@@ -1,8 +1,10 @@
+import asyncio
 import discord
 from discord import app_commands
 import random
 import logging
 from utils.database import get_user_balance, update_user_balance, get_roulette_stats, update_roulette_stats, get_roulette_leaderboard
+from utils.database import run_db
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +48,7 @@ def setup(bot, supabase):
         """Play roulette with HXC betting."""
         try:
             # Get user balance first for 'all' and 'max' options
-            user_data = get_user_balance(supabase, str(interaction.user.id))
+            user_data = await run_db(get_user_balance, supabase, str(interaction.user.id))
             if not user_data:
                 await interaction.response.send_message("❌ Error retrieving balance data!", ephemeral=True)
                 return
@@ -108,7 +110,7 @@ def setup(bot, supabase):
                 return
             
             # Deduct bet from balance
-            if not update_user_balance(supabase, str(interaction.user.id), bet, "subtract"):
+            if not await run_db(update_user_balance, supabase, str(interaction.user.id), bet, "subtract"):
                 await interaction.response.send_message("❌ Failed to process bet!", ephemeral=True)
                 return
             
@@ -142,7 +144,7 @@ def setup(bot, supabase):
                 else:
                     # Red/black losses are 1.5x the bet amount
                     additional_loss = int(bet * 0.5)
-                    update_user_balance(supabase, str(interaction.user.id), additional_loss, "subtract")
+                    await run_db(update_user_balance, supabase, str(interaction.user.id), additional_loss, "subtract")
             
             # Create beautiful result embed with dynamic styling
             embed = discord.Embed(
@@ -173,9 +175,9 @@ def setup(bot, supabase):
                     inline=True
                 )
                 # Add winnings to balance
-                update_user_balance(supabase, str(interaction.user.id), winnings, "add")
+                await run_db(update_user_balance, supabase, str(interaction.user.id), winnings, "add")
                 # Update stats (guild-specific)
-                update_roulette_stats(supabase, str(interaction.guild.id), str(interaction.user.id), "win", bet, winnings)
+                await run_db(update_roulette_stats, supabase, str(interaction.guild.id), str(interaction.user.id), "win", bet, winnings)
             else:
                 # Calculate total loss for red/black bets (1.5x)
                 if choice in ['red', 'black']:
@@ -192,7 +194,7 @@ def setup(bot, supabase):
                         inline=True
                     )
                 # Update stats (guild-specific)
-                update_roulette_stats(supabase, str(interaction.guild.id), str(interaction.user.id), "loss", bet, 0)
+                await run_db(update_roulette_stats, supabase, str(interaction.guild.id), str(interaction.user.id), "loss", bet, 0)
             
             # Removed new balance display as requested
             
@@ -216,7 +218,7 @@ def setup(bot, supabase):
         """View roulette statistics for yourself or another user."""
         try:
             target_user = user if user else interaction.user
-            stats = get_roulette_stats(supabase, str(interaction.guild.id), str(target_user.id))
+            stats = await run_db(get_roulette_stats, supabase, str(interaction.guild.id), str(target_user.id))
             
             if not stats:
                 message = f"{target_user.mention} hasn't played roulette yet!" if user else "You haven't played roulette yet!"
@@ -305,7 +307,7 @@ def setup(bot, supabase):
                 await interaction.response.send_message("❌ Limit must be between 1 and 25.", ephemeral=True)
                 return
                 
-            leaderboard_data = get_roulette_leaderboard(supabase, str(interaction.guild.id), limit)
+            leaderboard_data = await run_db(get_roulette_leaderboard, supabase, str(interaction.guild.id), limit)
             
             if not leaderboard_data:
                 await interaction.response.send_message("❌ No roulette data found for this server.", ephemeral=True)

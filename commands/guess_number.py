@@ -4,6 +4,7 @@ import asyncio
 import logging
 from discord import app_commands
 from utils.database import get_guess_stats, update_guess_stats, get_guess_number_leaderboard
+from utils.database import run_db
 import statistics
 from collections import Counter
 
@@ -69,7 +70,7 @@ def setup(bot, supabase):
                     if guess == target_number:
                         await user.send(f"🎉 Correct! You guessed the number {target_number}!")
                         try:
-                            update_guess_stats(supabase, guild_id, user_id, "correct", guesses, guess_gaps)
+                            await run_db(update_guess_stats, supabase, guild_id, user_id, "correct", guesses, guess_gaps)
                         except Exception as e:
                             logger.error(f"Failed to update guess stats: {str(e)}")
                             await user.send("⚠️ Could not update stats due to a database error.")
@@ -86,7 +87,7 @@ def setup(bot, supabase):
 
             await user.send(f"Game over! The correct number was {target_number}.")
             try:
-                update_guess_stats(supabase, guild_id, user_id, "incorrect", guesses, guess_gaps)
+                await run_db(update_guess_stats, supabase, guild_id, user_id, "incorrect", guesses, guess_gaps)
             except Exception as e:
                 logger.error(f"Failed to update guess stats: {str(e)}")
                 await user.send("⚠️ Could not update stats due to a database error.")
@@ -113,7 +114,7 @@ def setup(bot, supabase):
                 user_name = member.display_name
 
             try:
-                user_data = get_guess_stats(supabase, guild_id, user_id)
+                user_data = await run_db(get_guess_stats, supabase, guild_id, user_id)
             except Exception as e:
                 logger.error(f"Failed to get guess stats: {str(e)}")
                 await interaction.followup.send("⚠️ Could not retrieve stats due to a database error.", ephemeral=True)
@@ -187,7 +188,7 @@ def setup(bot, supabase):
             return
             
         try:
-            leaderboard_data = get_guess_number_leaderboard(supabase, guild_id, 10)
+            leaderboard_data = await run_db(get_guess_number_leaderboard, supabase, guild_id, 10)
             
             if not leaderboard_data:
                 await interaction.followup.send("No one has played the Guess Number game yet!")
@@ -243,4 +244,3 @@ def setup(bot, supabase):
         except Exception as e:
             logger.error(f"Failed to get Guess Number leaderboard: {str(e)}")
             await interaction.followup.send("⚠️ Could not retrieve the leaderboard due to an error.")
-

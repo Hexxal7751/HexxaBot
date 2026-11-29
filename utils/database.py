@@ -1,8 +1,34 @@
 from supabase import create_client
+import asyncio
+import functools
 import json
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+async def run_db(function, *args, **kwargs):
+    """Run a synchronous Supabase helper away from Discord's event loop."""
+    loop = asyncio.get_running_loop()
+    call = functools.partial(function, *args, **kwargs)
+    return await loop.run_in_executor(None, call)
+
+
+def _apply_stat_delta(supabase, guild_id, game, user_id, increments=None, minima=None, maxima=None, sets=None):
+    """Apply stat changes through one row-locked PostgreSQL RPC transaction."""
+    if not guild_id:
+        raise ValueError("guild_id is required for server statistics")
+    table_name = f"{game}_stats_{int(guild_id)}"
+    params = {
+        "p_table_name": table_name,
+        "p_user_id": str(user_id),
+        "p_increments": increments or {},
+        "p_minima": minima or {},
+        "p_maxima": maxima or {},
+        "p_sets": sets or {},
+    }
+    supabase.rpc("hexabot_apply_stat_delta", params).execute()
+    return True
 
 def create_server_tables(supabase, guild_id):
     """Create all necessary tables for a guild by calling the Supabase function."""
@@ -68,41 +94,11 @@ def get_tictactoe_stats(supabase, guild_id, user_id):
         return None
 
 def update_tictactoe_stats(supabase, guild_id, user_id, result):
-    """Update Tic Tac Toe stats for a user."""
-    table_name = f"tictactoe_stats_{guild_id}"
-    
-    try:
-        # Get current stats
-        current_stats = get_tictactoe_stats(supabase, guild_id, user_id)
-        
-        if current_stats:
-            # Update existing stats
-            updates = {
-                "total_games": current_stats["total_games"] + 1
-            }
-            
-            if result == "win":
-                updates["wins"] = current_stats["wins"] + 1
-            elif result == "loss":
-                updates["losses"] = current_stats["losses"] + 1
-            elif result == "draw":
-                updates["draws"] = current_stats["draws"] + 1
-                
-            supabase.table(table_name).update(updates).eq("user_id", user_id).execute()
-        else:
-            # Create new stats
-            new_stats = {
-                "user_id": user_id,
-                "wins": 1 if result == "win" else 0,
-                "losses": 1 if result == "loss" else 0,
-                "draws": 1 if result == "draw" else 0,
-                "total_games": 1
-            }
-            supabase.table(table_name).insert(new_stats).execute()
-            
-    except Exception as e:
-        logger.error(f"Error updating Tic Tac Toe stats: {str(e)}")
-        raise
+    """Atomically update Tic-Tac-Toe counters."""
+    if result not in {"win", "loss", "draw"}:
+        raise ValueError(f"Unsupported Tic-Tac-Toe result: {result}")
+    increments = {"total_games": 1, {"win": "wins", "loss": "losses", "draw": "draws"}[result]: 1}
+    return _apply_stat_delta(supabase, guild_id, "tictactoe", user_id, increments=increments)
 
 def get_tictactoe_leaderboard(supabase, guild_id, limit=10):
     """Get Tic Tac Toe leaderboard for a guild."""
@@ -113,81 +109,6 @@ def get_tictactoe_leaderboard(supabase, guild_id, limit=10):
         return response.data
     except Exception as e:
         logger.error(f"Error getting Tic Tac Toe leaderboard: {str(e)}")
-        return []
-
-# ✅ Roulette Functions (Guild-specific)
-def get_roulette_stats(supabase, guild_id, user_id):
-    """Get roulette stats for a user in a specific guild."""
-    table_name = f"roulette_stats_{guild_id}"
-    try:
-        response = supabase.table(table_name).select("*").eq("user_id", user_id).execute()
-        return response.data[0] if response.data else None
-    except Exception as e:
-        logger.error(f"Error getting roulette stats for {user_id} in guild {guild_id}: {str(e)}")
-        return None
-
-def update_roulette_stats(supabase, guild_id, user_id, result, bet_amount, win_amount=0):
-    """Update roulette stats for a user in a specific guild.
-    
-    Args:
-        supabase: Supabase client
-        guild_id: Guild ID
-        user_id: User ID
-        result: "win" or "loss"
-        bet_amount: Amount bet
-        win_amount: Amount won (0 for losses)
-    """
-    table_name = f"roulette_stats_{guild_id}"
-    try:
-        current_stats = get_roulette_stats(supabase, guild_id, user_id)
-        
-        if current_stats:
-            # Update existing stats
-            updates = {
-                "games_played": current_stats["games_played"] + 1,
-                "total_bet": current_stats["total_bet"] + bet_amount,
-                "updated_at": "now()"
-            }
-            
-            if result == "win":
-                updates["games_won"] = current_stats["games_won"] + 1
-                updates["total_won"] = current_stats["total_won"] + win_amount
-                if win_amount > current_stats["biggest_win"]:
-                    updates["biggest_win"] = win_amount
-            else:  # loss
-                updates["games_lost"] = current_stats["games_lost"] + 1
-                updates["total_lost"] = current_stats["total_lost"] + bet_amount
-                if bet_amount > current_stats["biggest_loss"]:
-                    updates["biggest_loss"] = bet_amount
-                    
-            supabase.table(table_name).update(updates).eq("user_id", user_id).execute()
-        else:
-            # Create new stats
-            new_stats = {
-                "user_id": user_id,
-                "games_played": 1,
-                "games_won": 1 if result == "win" else 0,
-                "games_lost": 1 if result == "loss" else 0,
-                "total_bet": bet_amount,
-                "total_won": win_amount if result == "win" else 0,
-                "total_lost": bet_amount if result == "loss" else 0,
-                "biggest_win": win_amount if result == "win" else 0,
-                "biggest_loss": bet_amount if result == "loss" else 0
-            }
-            supabase.table(table_name).insert(new_stats).execute()
-            
-    except Exception as e:
-        logger.error(f"Error updating roulette stats for {user_id} in guild {guild_id}: {str(e)}")
-        raise
-
-def get_roulette_leaderboard(supabase, guild_id, limit=10):
-    """Get roulette leaderboard for a specific guild (by total winnings)."""
-    table_name = f"roulette_stats_{guild_id}"
-    try:
-        response = supabase.table(table_name).select("*").order("total_won", desc=True).limit(limit).execute()
-        return response.data
-    except Exception as e:
-        logger.error(f"Error getting roulette leaderboard for guild {guild_id}: {str(e)}")
         return []
 
 # ✅ RPS Functions
@@ -206,36 +127,14 @@ def get_rps_stats(supabase, guild_id, user_id):
         return None
 
 def update_rps_stats(supabase, guild_id, user_id, result):
-    """Update user stats for Rock Paper Scissors."""
-    if not guild_id:
-        logger.error("No guild_id provided for update_rps_stats")
-        return
-
-    table = f"rps_stats_{guild_id}"
-    try:
-        stats = get_rps_stats(supabase, guild_id, user_id)
-
-        if stats:
-            update_data = {
-                "wins": stats["wins"] + (1 if result == "win" else 0),
-                "losses": stats["losses"] + (1 if result == "loss" else 0),
-                "ties": stats["ties"] + (1 if result == "tie" else 0),
-                "total_games": stats["total_games"] + 1
-            }
-            supabase.table(table).update(update_data).eq("user_id", user_id).execute()
-            logger.info(f"Updated RPS stats for user {user_id} in guild {guild_id}")
-        else:
-            supabase.table(table).insert({
-                "user_id": user_id,
-                "wins": 1 if result == "win" else 0,
-                "losses": 1 if result == "loss" else 0,
-                "ties": 1 if result == "tie" else 0,
-                "total_games": 1
-            }).execute()
-            logger.info(f"Created new RPS stats for user {user_id} in guild {guild_id}")
-    except Exception as e:
-        logger.error(f"Error updating RPS stats for user {user_id} in guild {guild_id}: {str(e)}")
-        raise
+    """Atomically update Rock-Paper-Scissors counters."""
+    if result not in {"win", "loss", "tie"}:
+        raise ValueError(f"Unsupported RPS result: {result}")
+    field = {"win": "wins", "loss": "losses", "tie": "ties"}[result]
+    return _apply_stat_delta(
+        supabase, guild_id, "rps", user_id,
+        increments={"total_games": 1, field: 1}
+    )
 
 def get_rps_leaderboard(supabase, guild_id, limit=10):
     """Get the RPS leaderboard for a guild."""
@@ -290,45 +189,15 @@ def get_guess_stats(supabase, guild_id, user_id):
         return None
 
 def update_guess_stats(supabase, guild_id, user_id, result, guesses, guess_gaps):
-    """Update user stats for the Guess Number game."""
-    if not guild_id:
-        logger.error("No guild_id provided for update_guess_stats")
-        return
-
-    table = f"guess_number_stats_{guild_id}"
-    try:
-        stats = get_guess_stats(supabase, guild_id, user_id)
-
-        # Convert lists to JSON strings
-        guesses_json = json.dumps(guesses)
-        guess_gaps_json = json.dumps(guess_gaps)
-
-        if stats:
-            new_correct = stats["correct_guesses"] + (1 if result == "correct" else 0)
-            new_incorrect = stats["incorrect_guesses"] + (1 if result == "incorrect" else 0)
-            new_total = stats["total_games"] + 1
-
-            supabase.table(table).update({
-                "correct_guesses": new_correct,
-                "incorrect_guesses": new_incorrect,
-                "total_games": new_total,
-                "guesses": guesses_json,
-                "guess_gaps": guess_gaps_json
-            }).eq("user_id", user_id).execute()
-            logger.info(f"Updated guess stats for user {user_id} in guild {guild_id}")
-        else:
-            supabase.table(table).insert({
-                "user_id": user_id,
-                "correct_guesses": 1 if result == "correct" else 0,
-                "incorrect_guesses": 1 if result == "incorrect" else 0,
-                "total_games": 1,
-                "guesses": guesses_json,
-                "guess_gaps": guess_gaps_json
-            }).execute()
-            logger.info(f"Created new guess stats for user {user_id} in guild {guild_id}")
-    except Exception as e:
-        logger.error(f"Error updating guess stats for user {user_id} in guild {guild_id}: {str(e)}")
-        raise
+    """Atomically increment Guess Number counters and replace latest attempt data."""
+    if result not in {"correct", "incorrect"}:
+        raise ValueError(f"Unsupported Guess Number result: {result}")
+    field = "correct_guesses" if result == "correct" else "incorrect_guesses"
+    return _apply_stat_delta(
+        supabase, guild_id, "guess_number", user_id,
+        increments={"total_games": 1, field: 1},
+        sets={"guesses": guesses, "guess_gaps": guess_gaps}
+    )
 
 def get_guess_number_leaderboard(supabase, guild_id, limit=10):
     """Get the Guess Number leaderboard for a guild."""
@@ -367,83 +236,48 @@ def get_guess_number_leaderboard(supabase, guild_id, limit=10):
         return []
 
 # ✅ Cleanup Functions
+
+def _read_table_user_ids(supabase, table_name):
+    response = supabase.table(table_name).select("user_id").execute()
+    return response.data or []
+
+
+def _delete_table_user(supabase, table_name, user_id):
+    response = supabase.table(table_name).delete().eq("user_id", user_id).execute()
+    return len(response.data or [])
+
+
 async def get_all_users_data(supabase, guild_id):
-    """Get all users with stats in the database for a guild."""
+    """Fetch all user IDs from the legacy cleanup tables without blocking Discord."""
     if not guild_id:
         logger.error("No guild_id provided for get_all_users_data")
         return []
-    
-    rps_table = f"rps_stats_{guild_id}"
-    guess_table = f"guess_number_stats_{guild_id}"
     users = set()
-    
-    try:
-        # Get RPS users
-        rps_response = supabase.table(rps_table).select("user_id").execute()
-        if rps_response.data:
-            for entry in rps_response.data:
-                users.add(entry.get("user_id"))
-        
-        # Get Guess Number users
-        guess_response = supabase.table(guess_table).select("user_id").execute()
-        if guess_response.data:
-            for entry in guess_response.data:
-                users.add(entry.get("user_id"))
-        
-        return list(users)
-    except Exception as e:
-        logger.error(f"Error getting all users data for guild {guild_id}: {str(e)}")
-        return []
+    for table in (f"rps_stats_{guild_id}", f"guess_number_stats_{guild_id}"):
+        try:
+            rows = await run_db(_read_table_user_ids, supabase, table)
+            users.update(row.get("user_id") for row in rows if row.get("user_id"))
+        except Exception:
+            logger.exception("Could not read cleanup table %s", table)
+    return list(users)
+
 
 async def clean_missing_users_data(supabase, guild, member_ids):
-    """Remove data for users who are not in the member_ids list."""
+    """Remove legacy RPS/Guess Number records for IDs not in the supplied guild list."""
     if not guild or not guild.id:
         logger.error("No guild provided for clean_missing_users_data")
         return 0, 0
-    
     guild_id = str(guild.id)
-    rps_table = f"rps_stats_{guild_id}"
-    guess_table = f"guess_number_stats_{guild_id}"
-    
-    deleted_rps = 0
-    deleted_guess = 0
-    
-    try:
-        # Get all users in database
-        all_db_users = await get_all_users_data(supabase, guild_id)
-        
-        # Find users to delete (in DB but not in member_ids)
-        users_to_delete = [user_id for user_id in all_db_users if user_id not in member_ids]
-        
-        if not users_to_delete:
-            return 0, 0
-        
-        logger.info(f"Cleaning up data for {len(users_to_delete)} users in guild {guild_id}")
-        
-        # Delete users from RPS table
-        for user_id in users_to_delete:
+    users = await get_all_users_data(supabase, guild_id)
+    remove_ids = [uid for uid in users if uid not in member_ids]
+    deleted = [0, 0]
+    for index, table in enumerate((f"rps_stats_{guild_id}", f"guess_number_stats_{guild_id}")):
+        for user_id in remove_ids:
             try:
-                resp = supabase.table(rps_table).delete().eq("user_id", user_id).execute()
-                if resp and resp.data:
-                    deleted_rps += len(resp.data) 
-            except Exception as e:
-                logger.error(f"Error deleting RPS data for user {user_id}: {str(e)}")
-        
-        # Delete users from Guess Number table
-        for user_id in users_to_delete:
-            try:
-                resp = supabase.table(guess_table).delete().eq("user_id", user_id).execute()
-                if resp and resp.data:
-                    deleted_guess += len(resp.data)
-            except Exception as e:
-                logger.error(f"Error deleting Guess Number data for user {user_id}: {str(e)}")
-        
-        logger.info(f"Deleted {deleted_rps} RPS entries and {deleted_guess} Guess Number entries")
-        return deleted_rps, deleted_guess
-    
-    except Exception as e:
-        logger.error(f"Error in clean_missing_users_data for guild {guild_id}: {str(e)}")
-        return 0, 0
+                deleted[index] += await run_db(_delete_table_user, supabase, table, user_id)
+            except Exception:
+                logger.exception("Could not delete %s from %s", user_id, table)
+    return tuple(deleted)
 
 # ✅ Battle Game Functions
 
@@ -469,30 +303,14 @@ def get_battle_stats(supabase, guild_id, user_id):
         return None
 
 def update_battle_stats(supabase, guild_id, user_id, result):
-    """Update Battle stats for a user."""
-    table_name = f"battle_stats_{guild_id}"
-    try:
-        current_stats = get_battle_stats(supabase, guild_id, user_id)
-        if current_stats:
-            updates = {
-                "total_games": current_stats["total_games"] + 1
-            }
-            if result == "win":
-                updates["wins"] = current_stats["wins"] + 1
-            elif result == "loss":
-                updates["losses"] = current_stats["losses"] + 1
-            supabase.table(table_name).update(updates).eq("user_id", user_id).execute()
-        else:
-            new_stats = {
-                "user_id": user_id,
-                "wins": 1 if result == "win" else 0,
-                "losses": 1 if result == "loss" else 0,
-                "total_games": 1
-            }
-            supabase.table(table_name).insert(new_stats).execute()
-    except Exception as e:
-        logger.error(f"Error updating Battle stats: {str(e)}")
-        raise
+    """Atomically update Battle counters."""
+    if result not in {"win", "loss"}:
+        raise ValueError(f"Unsupported Battle result: {result}")
+    field = "wins" if result == "win" else "losses"
+    return _apply_stat_delta(
+        supabase, guild_id, "battle", user_id,
+        increments={"total_games": 1, field: 1}
+    )
 
 def get_battle_leaderboard(supabase, guild_id, limit=10):
     """Get Battle leaderboard for a guild."""
@@ -528,45 +346,26 @@ def get_flipnfind_stats(supabase, guild_id, user_id):
         return None
 
 def update_flipnfind_stats(supabase, guild_id, user_id, result, game_time=None, turns=None, star_cards=None):
-    """Update Flip & Find stats for a user (now per-difficulty, user_id should be f'{user_id}_{difficulty}')."""
-    table_name = f"flipnfind_stats_{guild_id}"
-    try:
-        current_stats = get_flipnfind_stats(supabase, guild_id, user_id)
-        updates = {}
-        if current_stats:
-            updates = {
-                "total_games": current_stats["total_games"] + 1,
-                "total_turns": current_stats["total_turns"] + (turns or 0),
-                "total_time": current_stats["total_time"] + (game_time or 0)
-            }
-            if result == "win":
-                updates["wins"] = current_stats["wins"] + 1
-            elif result == "loss":
-                updates["losses"] = current_stats["losses"] + 1
-            if game_time and (current_stats["best_time"] is None or game_time < current_stats["best_time"]):
-                updates["best_time"] = game_time
-            if turns and (current_stats["best_turns"] is None or turns < current_stats["best_turns"]):
-                updates["best_turns"] = turns
-            if star_cards is not None:
-                updates["star_cards"] = current_stats.get("star_cards", 0) + star_cards
-            supabase.table(table_name).update(updates).eq("user_id", user_id).execute()
-        else:
-            new_stats = {
-                "user_id": user_id,
-                "wins": 1 if result == "win" else 0,
-                "losses": 1 if result == "loss" else 0,
-                "total_games": 1,
-                "total_turns": turns or 0,
-                "total_time": game_time or 0,
-                "best_time": game_time,
-                "best_turns": turns
-            }
-            if star_cards is not None:
-                new_stats["star_cards"] = star_cards
-            supabase.table(table_name).insert(new_stats).execute()
-    except Exception as e:
-        logger.error(f"Error updating Flip & Find stats: {str(e)}")
-        raise
+    """Atomically update Flip & Find counters and best-result values."""
+    if result not in {"win", "loss"}:
+        raise ValueError(f"Unsupported Flip & Find result: {result}")
+    increments = {
+        "total_games": 1,
+        "total_turns": int(turns or 0),
+        "total_time": float(game_time or 0),
+        ("wins" if result == "win" else "losses"): 1,
+    }
+    if star_cards is not None:
+        increments["star_cards"] = int(star_cards)
+    minima = {}
+    if game_time and game_time > 0:
+        minima["best_time"] = float(game_time)
+    if turns and turns > 0:
+        minima["best_turns"] = int(turns)
+    return _apply_stat_delta(
+        supabase, guild_id, "flipnfind", user_id,
+        increments=increments, minima=minima
+    )
 
 def get_flipnfind_leaderboard(supabase, guild_id, limit=10):
     """Get Flip & Find leaderboard for a guild (sum stats across all difficulties for each user)."""
@@ -618,68 +417,26 @@ def get_kidnapped_jack_stats(supabase, guild_id, user_id):
         return None
 
 def update_kidnapped_jack_stats(supabase, guild_id, user_id, result, game_time=None, win_place=0):
-    """Update Kidnapped Jack stats for a user.
-    
-    Args:
-        supabase: Supabase client
-        guild_id: ID of the guild
-        user_id: ID of the user
-        result: 'escape' or 'kidnapper'
-        game_time: Duration of the game in seconds
-        win_place: Placement in the game (1 = first place, 2 = second, etc.)
-    """
-    table_name = f"kidnapped_jack_stats_{guild_id}"
-    try:
-        current_stats = get_kidnapped_jack_stats(supabase, guild_id, user_id)
-        updates = {}
-        
-        if current_stats:
-            # Update existing stats
-            updates = {
-                "games_played": current_stats.get("games_played", 0) + 1,
-                "total_time": current_stats.get("total_time", 0) + (game_time or 0)
-            }
-            
-            # Update result-specific stats
-            if result == "escape":
-                updates["escapes"] = current_stats.get("escapes", 0) + 1
-            elif result == "kidnapper":
-                updates["kidnapper_count"] = current_stats.get("kidnapper_count", 0) + 1
-            
-            # Update best time if this game was faster
-            if game_time and (current_stats.get("best_time") is None or game_time < current_stats["best_time"]):
-                updates["best_time"] = game_time
-            
-            # Update best placement if this is better
-            if win_place > 0 and (current_stats.get("best_placement") is None or win_place < current_stats["best_placement"]):
-                updates["best_placement"] = win_place
-            
-            # Update total wins and placements
-            if win_place > 0:
-                updates["total_wins"] = current_stats.get("total_wins", 0) + (1 if win_place == 1 else 0)
-                updates["total_placements"] = current_stats.get("total_placements", 0) + 1
-                updates["placement_sum"] = current_stats.get("placement_sum", 0) + win_place
-            
-            supabase.table(table_name).update(updates).eq("user_id", user_id).execute()
-        else:
-            # Create new stats entry
-            new_stats = {
-                "guild_id": guild_id,
-                "user_id": user_id,
-                "games_played": 1,
-                "escapes": 1 if result == "escape" else 0,
-                "kidnapper_count": 1 if result == "kidnapper" else 0,
-                "total_time": game_time or 0,
-                "best_time": game_time,
-                "best_placement": win_place if win_place > 0 else None,
-                "total_wins": 1 if win_place == 1 else 0,
-                "total_placements": 1 if win_place > 0 else 0,
-                "placement_sum": win_place if win_place > 0 else 0
-            }
-            supabase.table(table_name).insert(new_stats).execute()
-    except Exception as e:
-        logger.error(f"Error updating Kidnapped Jack stats: {str(e)}")
-        raise
+    """Atomically update Kidnapped Jack placement and duration statistics."""
+    if result not in {"escape", "kidnapper"}:
+        raise ValueError(f"Unsupported Kidnapped Jack result: {result}")
+    increments = {
+        "games_played": 1,
+        "total_time": float(game_time or 0),
+        ("escapes" if result == "escape" else "kidnapper_count"): 1,
+    }
+    minima = {}
+    if game_time and game_time > 0:
+        minima["best_time"] = float(game_time)
+    if win_place and win_place > 0:
+        increments["total_wins"] = 1 if win_place == 1 else 0
+        increments["total_placements"] = 1
+        increments["placement_sum"] = int(win_place)
+        minima["best_placement"] = int(win_place)
+    return _apply_stat_delta(
+        supabase, guild_id, "kidnapped_jack", user_id,
+        increments=increments, minima=minima
+    )
 
 def get_kidnapped_jack_leaderboard(supabase, guild_id, limit=10):
     """Get Kidnapped Jack leaderboard for a guild."""
@@ -707,52 +464,39 @@ def get_user_balance(supabase, user_id):
                 "total_earned": 1000,
                 "total_spent": 0
             }
-            supabase.table("economy").insert(new_user).execute()
-            return new_user
+            try:
+                supabase.table("economy").insert(new_user).execute()
+                return new_user
+            except Exception:
+                # Another concurrent request may have created the row first.
+                retry = supabase.table("economy").select("*").eq("user_id", user_id).execute()
+                if retry.data:
+                    return retry.data[0]
+                raise
     except Exception as e:
         logger.error(f"Error getting user balance for {user_id}: {str(e)}")
         return None
 
 def update_user_balance(supabase, user_id, amount, operation="add"):
-    """Update user's HXC balance.
-    
-    Args:
-        supabase: Supabase client
-        user_id: User ID
-        amount: Amount to add/subtract
-        operation: "add" or "subtract"
-    """
+    """Atomically adjust HXC balance and lifetime earned/spent totals."""
     try:
-        current_data = get_user_balance(supabase, user_id)
-        if not current_data:
-            return False
-            
-        new_balance = current_data["balance"]
-        total_earned = current_data["total_earned"]
-        total_spent = current_data["total_spent"]
-        
+        amount = int(amount)
+        if amount < 0:
+            raise ValueError("amount must be non-negative; use operation to choose direction")
         if operation == "add":
-            new_balance += amount
-            total_earned += amount
+            delta = amount
         elif operation == "subtract":
-            # Allow negative balances - remove insufficient funds check
-            new_balance -= amount
-            total_spent += amount
+            delta = -amount
         else:
             return False
-            
-        updates = {
-            "balance": new_balance,
-            "total_earned": total_earned,
-            "total_spent": total_spent,
-            "updated_at": "now()"
-        }
-        
-        supabase.table("economy").update(updates).eq("user_id", user_id).execute()
-        return True
+        response = supabase.rpc(
+            "hexabot_adjust_balance",
+            {"p_user_id": str(user_id), "p_delta": delta}
+        ).execute()
+        return response.data is not False
     except Exception as e:
-        logger.error(f"Error updating balance for {user_id}: {str(e)}")
-        return False
+        logger.error(f"Atomic balance update failed for {user_id}: {str(e)}")
+        raise
 
 def get_economy_leaderboard(supabase, limit=10):
     """Get economy leaderboard (richest users)."""
@@ -776,58 +520,21 @@ def get_roulette_stats(supabase, guild_id, user_id):
         return None
 
 def update_roulette_stats(supabase, guild_id, user_id, result, bet_amount, winnings):
-    """Update roulette stats for a user.
-    
-    Args:
-        supabase: Supabase client
-        guild_id: ID of the guild
-        user_id: ID of the user
-        result: 'win' or 'loss'
-        bet_amount: Amount bet
-        winnings: Amount won (0 if loss)
-    """
-    table_name = f"roulette_stats_{guild_id}"
-    try:
-        current_stats = get_roulette_stats(supabase, guild_id, user_id)
-        
-        if current_stats:
-            # Update existing stats
-            updates = {
-                "games_played": current_stats["games_played"] + 1,
-                "total_bet": current_stats["total_bet"] + bet_amount,
-                "updated_at": "now()"
-            }
-            
-            if result == "win":
-                updates.update({
-                    "games_won": current_stats["games_won"] + 1,
-                    "total_won": current_stats["total_won"] + winnings,
-                    "biggest_win": max(current_stats["biggest_win"], winnings)
-                })
-            else:
-                updates.update({
-                    "total_lost": current_stats["total_lost"] + bet_amount,
-                    "biggest_loss": max(current_stats["biggest_loss"], bet_amount)
-                })
-            
-            supabase.table(table_name).update(updates).eq("user_id", user_id).execute()
-        else:
-            # Create new stats entry
-            new_stats = {
-                "user_id": user_id,
-                "games_played": 1,
-                "games_won": 1 if result == "win" else 0,
-                "total_bet": bet_amount,
-                "total_won": winnings if result == "win" else 0,
-                "total_lost": bet_amount if result == "loss" else 0,
-                "biggest_win": winnings if result == "win" else 0,
-                "biggest_loss": bet_amount if result == "loss" else 0
-            }
-            supabase.table(table_name).insert(new_stats).execute()
-            
-    except Exception as e:
-        logger.error(f"Error updating roulette stats: {str(e)}")
-        raise
+    """Atomically update roulette totals and biggest-result values."""
+    bet_amount = int(bet_amount)
+    winnings = int(winnings or 0)
+    if result not in {"win", "loss"}:
+        raise ValueError(f"Unsupported roulette result: {result}")
+    increments = {"games_played": 1, "total_bet": bet_amount}
+    maxima = {}
+    if result == "win":
+        increments.update({"games_won": 1, "total_won": winnings})
+        maxima["biggest_win"] = winnings
+    else:
+        increments.update({"games_lost": 1, "total_lost": bet_amount})
+        maxima["biggest_loss"] = bet_amount
+    return _apply_stat_delta(supabase, guild_id, "roulette", user_id,
+                             increments=increments, maxima=maxima)
 
 def get_roulette_leaderboard(supabase, guild_id, limit=10):
     """Get roulette leaderboard for a guild."""
@@ -926,79 +633,23 @@ def can_claim_reward(supabase, user_id, reward_type):
 
 # Update claim_reward to be user-specific only
 def claim_reward(supabase, user_id, reward_type):
-    """Claim a reward and update social data (global)."""
-    try:
-        from datetime import datetime, timezone, timedelta
-        
-        # Check if can claim
-        can_claim, time_left, current_streak = can_claim_reward(supabase, user_id, reward_type)
-        if not can_claim:
-            return False, 0, current_streak
-        
-        # Calculate reward amounts
-        base_rewards = {
-            "daily": 100,
-            "monthly": 3000,
-            "yearly": 36500
-        }
-        
-        base_amount = base_rewards[reward_type]
-        streak_bonus = min(current_streak * 0.1, 1.0)
-        total_amount = int(base_amount * (1 + streak_bonus))
-        
-        # Get or create social data
-        social_data = get_social_data(supabase, user_id)
-        now = datetime.now(timezone.utc)
-        last_claim_field = f"last_{reward_type}"
-        streak_field = f"{reward_type}_streak"
-        
-        if social_data:
-            last_claim = social_data.get(last_claim_field)
-            new_streak = current_streak + 1
-            
-            # For daily: reset if more than 48 hours
-            if reward_type == "daily" and last_claim:
-                if isinstance(last_claim, str):
-                    last_claim = datetime.fromisoformat(last_claim.replace('Z', '+00:00'))
-                if now - last_claim > timedelta(hours=48):
-                    new_streak = 1
-            
-            # Update social data
-            updates = {
-                last_claim_field: now.isoformat(),
-                streak_field: new_streak,
-                f"total_{reward_type}_claimed": social_data.get(f"total_{reward_type}_claimed", 0) + 1,
-                "updated_at": now.isoformat()
-            }
-            supabase.table("social").update(updates).eq("user_id", user_id).execute()
-        else:
-            # Create new entry
-            new_streak = 1
-            new_entry = {
-                "user_id": user_id,
-                last_claim_field: now.isoformat(),
-                streak_field: new_streak,
-                f"total_{reward_type}_claimed": 1,
-                "daily_streak": 1 if reward_type == "daily" else 0,
-                "monthly_streak": 1 if reward_type == "monthly" else 0,
-                "yearly_streak": 1 if reward_type == "yearly" else 0,
-                "total_daily_claimed": 1 if reward_type == "daily" else 0,
-                "total_monthly_claimed": 1 if reward_type == "monthly" else 0,
-                "total_yearly_claimed": 1 if reward_type == "yearly" else 0,
-                "created_at": now.isoformat(),
-                "updated_at": now.isoformat()
-            }
-            supabase.table("social").insert(new_entry).execute()
-        
-        # Add HXC to user balance
-        success = update_user_balance(supabase, user_id, total_amount, "add")
-        return success, total_amount, new_streak
-        
-    except Exception as e:
-        logger.error(f"Error claiming {reward_type} reward for {user_id}: {str(e)}")
+    """Claim a reward atomically; the database locks the user's reward row."""
+    if reward_type not in {"daily", "monthly", "yearly"}:
         return False, 0, 0
-
-# ✅ Job System Functions (Bot-wide)
+    try:
+        response = supabase.rpc(
+            "hexabot_claim_reward",
+            {"p_user_id": str(user_id), "p_reward_type": reward_type}
+        ).execute()
+        data = response.data
+        if isinstance(data, list):
+            data = data[0] if data else {}
+        if not isinstance(data, dict):
+            return False, 0, 0
+        return bool(data.get("success")), int(data.get("reward", 0)), int(data.get("streak", 0))
+    except Exception as e:
+        logger.error(f"Atomic {reward_type} reward claim failed for {user_id}: {str(e)}")
+        raise
 
 def get_job_data(supabase, user_id):
     """Get job data for a user."""
@@ -1024,6 +675,13 @@ def create_job_data(supabase, user_id):
         supabase.table("jobs").insert(new_data).execute()
         return new_data
     except Exception as e:
+        # A concurrent /job or /work may have created this user's row first.
+        try:
+            existing = get_job_data(supabase, user_id)
+            if existing:
+                return existing
+        except Exception:
+            pass
         logger.error(f"Error creating job data for {user_id}: {str(e)}")
         return None
 
@@ -1067,24 +725,20 @@ def quit_job(supabase, user_id):
         return False
 
 def add_work_experience(supabase, user_id, exp_amount, earnings):
-    """Add work experience and update work stats for a user."""
+    """Atomically increment work experience, count, and lifetime earnings."""
     try:
-        from datetime import datetime, timezone
-        job_data = get_job_data(supabase, user_id)
-        if not job_data:
-            return False
-            
-        updates = {
-            "experience": job_data["experience"] + exp_amount,
-            "last_work": datetime.now(timezone.utc).isoformat(),
-            "work_count": job_data["work_count"] + 1,
-            "total_earned": job_data["total_earned"] + earnings,
-            "grace_period_start": None  # Reset grace period on successful work
-        }
-        return update_job_data(supabase, user_id, updates)
+        response = supabase.rpc(
+            "hexabot_add_work_progress",
+            {
+                "p_user_id": str(user_id),
+                "p_experience": int(exp_amount),
+                "p_earnings": int(earnings),
+            }
+        ).execute()
+        return response.data is not False
     except Exception as e:
-        logger.error(f"Error adding work experience for {user_id}: {str(e)}")
-        return False
+        logger.error(f"Atomic work progress update failed for {user_id}: {str(e)}")
+        raise
 
 def start_grace_period(supabase, user_id):
     """Start grace period for a user who hasn't worked enough."""
@@ -1099,19 +753,14 @@ def start_grace_period(supabase, user_id):
         return False
 
 def fire_user(supabase, user_id, exp_penalty):
-    """Fire a user from their job and deduct experience."""
+    """Fire a user without losing experience updates from concurrent work."""
     try:
-        job_data = get_job_data(supabase, user_id)
-        if not job_data:
-            return False
-            
-        updates = {
-            "current_job": None,
-            "experience": max(0, job_data["experience"] - exp_penalty),
-            "work_count": 0,
-            "grace_period_start": None
-        }
-        return update_job_data(supabase, user_id, updates)
+        response = supabase.rpc(
+            "hexabot_fire_user",
+            {"p_user_id": str(user_id), "p_exp_penalty": int(exp_penalty)}
+        ).execute()
+        return response.data is not False
     except Exception as e:
-        logger.error(f"Error firing user {user_id}: {str(e)}")
-        return False
+        logger.error(f"Atomic job termination failed for {user_id}: {str(e)}")
+        raise
+

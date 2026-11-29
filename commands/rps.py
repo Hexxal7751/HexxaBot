@@ -1,8 +1,10 @@
+import asyncio
 import discord
 import random
 import logging
 from discord import app_commands
 from utils.database import get_rps_stats, update_rps_stats, get_rps_leaderboard
+from utils.database import run_db
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,7 @@ def setup(bot, supabase):
             result_message = f"🤝 It's a tie! Both chose {choice.value.capitalize()}!"        
 
         try:
-            update_rps_stats(supabase, guild_id, user_id, result)
+            await run_db(update_rps_stats, supabase, guild_id, user_id, result)
         except Exception as e:
             logger.error(f"Failed to update RPS stats: {str(e)}")
             # Continue with the game even if stats update fails
@@ -74,7 +76,7 @@ def setup(bot, supabase):
         user_name = member.name if member else interaction.user.name
         
         try:
-            stats = get_rps_stats(supabase, guild_id, user_id)
+            stats = await run_db(get_rps_stats, supabase, guild_id, user_id)
             if stats:
                 wins = stats["wins"]
                 losses = stats["losses"]
@@ -103,7 +105,7 @@ def setup(bot, supabase):
             return
             
         try:
-            leaderboard_data = get_rps_leaderboard(supabase, guild_id, 10)
+            leaderboard_data = await run_db(get_rps_leaderboard, supabase, guild_id, 10)
             
             if not leaderboard_data:
                 await interaction.followup.send("No one has played Rock Paper Scissors yet!")

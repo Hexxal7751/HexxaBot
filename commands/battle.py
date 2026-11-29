@@ -5,6 +5,7 @@ import logging
 import time
 from discord import app_commands
 from utils.database import get_battle_stats, update_battle_stats, get_battle_leaderboard, update_user_balance, get_user_balance
+from utils.database import run_db
 from collections import defaultdict
 
 logger = logging.getLogger(__name__)
@@ -300,131 +301,65 @@ class BattleView(discord.ui.View):
     async def finish_battle(self):
         if not self.game.running:
             return
-            
         self.running = False
-        
-        # Update battle stats in database
-        guild_id = str(self.interaction.guild.id) if self.interaction and hasattr(self.interaction, 'guild') and self.interaction.guild else None
-        
-        if guild_id and not (self.game.winner.is_bot and self.game.loser.is_bot):
-            # Only update stats and rewards for battles with at least one human player
-            if not self.game.winner.is_bot or not self.game.loser.is_bot:
-                # Update winner stats and get reward info
-                if not self.game.winner.is_bot:
-                    winner_stats = update_battle_stats(self.supabase, guild_id, str(self.game.winner.user.id), "win")
-                    winner_balance = update_user_balance(self.supabase, guild_id, str(self.game.winner.user.id), "hxc", "battle_win")
-                    
-                    # Calculate rewards
+        guild_id = str(self.interaction.guild.id) if self.interaction and self.interaction.guild else None
+        winner = self.game.winner
+        loser = self.game.loser
+        reward_info = None
+
+        if guild_id:
+            try:
+                if not winner.is_bot:
+                    await run_db(update_battle_stats, self.supabase, guild_id, str(winner.user.id), "win")
+                if not loser.is_bot:
+                    await run_db(update_battle_stats, self.supabase, guild_id, str(loser.user.id), "loss")
+
+                if not winner.is_bot:
                     base_reward = BASE_REWARD
-                    move_bonus = min(self.game.move_count * MOVE_REWARD, 50)  # Cap move bonus at 50 HXC
-                    
-                    # Streak bonus (if any)
-                    streak = winner_stats.get('streak', 0) if winner_stats else 0
-                    streak_bonus_pct = min(streak * STREAK_BONUS_PCT, MAX_STREAK_BONUS)
-                    streak_bonus = int((base_reward * streak_bonus_pct) / 100)
-                    
-                    total_reward = base_reward + move_bonus + streak_bonus
-                    
-                    # Update loser stats and apply penalty (if human)
-                    if not self.game.loser.is_bot:
-                        loser_stats = update_battle_stats(self.supabase, guild_id, str(self.game.loser.user.id), "loss")
-                        loser_balance = update_user_balance(self.supabase, guild_id, str(self.game.loser.user.id), "hxc", "battle_loss")
-                        penalty = LOSER_PENALTY
-                    else:
-                        loser_balance = get_user_balance(self.supabase, guild_id, str(self.game.loser.user.id), "hxc")
-                        penalty = 0
-                else:
-                    # If winner is a bot, just update the human loser's stats
-                    if not self.game.loser.is_bot:
-                        loser_stats = update_battle_stats(self.supabase, guild_id, str(self.game.loser.user.id), "loss")
-                        loser_balance = update_user_balance(self.supabase, guild_id, str(self.game.loser.user.id), "hxc", "battle_loss")
-                        penalty = LOSER_PENALTY
-                    else:
-                        loser_balance = {"balance": 0}
-                        penalty = 0
-                    
-                    # Set default values for winner (bot)
-                    base_reward = 0
-                    move_bonus = 0
-                    streak_bonus = 0
-                    total_reward = 0
-                    winner_balance = {"balance": 0}
-                
-                # Store reward info for the final message
-                self.game.reward_info = {
-                    "winner": {
-                        "base_reward": base_reward,
-                        "move_bonus": move_bonus,
-                        "streak_bonus": streak_bonus,
-                        "streak_bonus_pct": streak_bonus_pct,
-                        "total": total_reward,
-                        "new_balance": winner_balance["balance"] if winner_balance else 0
-                    },
-                    "loser": {
-                        "penalty": penalty,
-                        "new_balance": loser_balance["balance"] if loser_balance else 0
+                    move_bonus = min(self.game.move_count * MOVE_REWARD, 50)
+                    total_reward = base_reward + move_bonus
+                    await run_db(update_user_balance, self.supabase, str(winner.user.id), total_reward, "add")
+                    winner_data = await run_db(get_user_balance, self.supabase, str(winner.user.id)) or {}
+                    reward_info = {
+                        "winner": {"base_reward": base_reward, "move_bonus": move_bonus,
+                                   "streak_bonus": 0, "streak_bonus_pct": 0,
+                                   "total": total_reward, "new_balance": winner_data.get("balance", 0)},
+                        "loser": {"penalty": 0, "new_balance": 0},
                     }
-                }
-            else:
-                # Bot battle - just update stats
-                if not self.game.loser.is_bot:
-                    update_battle_stats(self.supabase, guild_id, str(self.game.loser.user.id), "loss")
-                if not self.game.winner.is_bot:
-                    update_battle_stats(self.supabase, guild_id, str(self.game.winner.user.id), "win")
-        
-        # Create the results embed
+                if not loser.is_bot:
+                    await run_db(update_user_balance, self.supabase, str(loser.user.id), LOSER_PENALTY, "subtract")
+                    loser_data = await run_db(get_user_balance, self.supabase, str(loser.user.id)) or {}
+                    if reward_info is None:
+                        reward_info = {"winner": {"base_reward": 0, "move_bonus": 0, "streak_bonus": 0,
+                                                    "streak_bonus_pct": 0, "total": 0, "new_balance": 0},
+                                       "loser": {"penalty": LOSER_PENALTY, "new_balance": loser_data.get("balance", 0)}}
+                    else:
+                        reward_info["loser"] = {"penalty": LOSER_PENALTY, "new_balance": loser_data.get("balance", 0)}
+            except Exception:
+                logger.exception("Failed to save V7 battle stats or rewards")
+
         result_embed = discord.Embed(
-            title=f"🏆 Battle Results 🏆",
-            description=f"**{self.game.winner.user.mention}** defeated **{self.game.loser.user.mention}** in {self.game.move_count} moves!",
+            title="🏆 Battle Results",
+            description=f"**{winner.user.mention}** defeated **{loser.user.mention}** in {self.game.move_count} moves!",
             color=discord.Color.gold()
         )
-        
-        # Add winner/loser fields
-        result_embed.add_field(
-            name="🏆 Winner",
-            value=f"{self.game.winner.user.mention}",
-            inline=True
-        )
-        result_embed.add_field(
-            name="💔 Loser",
-            value=f"{self.game.loser.user.mention}",
-            inline=True
-        )
-        
-        # Add reward information if available
-        if hasattr(self.game, 'reward_info') and not self.game.winner.is_bot:
-            winner_info = self.game.reward_info["winner"]
-            reward_text = f"**+{winner_info['total']} HXC**"
-            reward_text += f"\n• Base: {winner_info['base_reward']} HXC"
-            reward_text += f"\n• Moves: +{winner_info['move_bonus']} HXC"
-            if winner_info['streak_bonus'] > 0:
-                reward_text += f"\n• Streak: +{winner_info['streak_bonus']} HXC ({winner_info['streak_bonus_pct']}%)"
-            
-            result_embed.add_field(
-                name="💰 Winner's Rewards",
-                value=reward_text,
-                inline=False
-            )
-        
-        # Add penalty information if applicable
-        if hasattr(self.game, 'reward_info') and not self.game.loser.is_bot and self.game.reward_info["loser"]["penalty"] > 0:
-            loser_info = self.game.reward_info["loser"]
-            result_embed.add_field(
-                name="💸 Loser's Penalty",
-                value=f"-{loser_info['penalty']} HXC",
-                inline=False
-            )
-        
-        # Send the results to the channel
-        if hasattr(self, 'message') and self.message:
+        result_embed.add_field(name="🏆 Winner", value=winner.user.mention, inline=True)
+        result_embed.add_field(name="💔 Loser", value=loser.user.mention, inline=True)
+        if reward_info and not winner.is_bot and reward_info["winner"]["total"]:
+            info = reward_info["winner"]
+            result_embed.add_field(name="💰 Winner's reward",
+                                   value=f"**+{info['total']} HXC**\nBase: {info['base_reward']} · Move bonus: {info['move_bonus']}",
+                                   inline=False)
+        if reward_info and not loser.is_bot and reward_info["loser"]["penalty"]:
+            result_embed.add_field(name="💸 Loser's penalty", value=f"-{reward_info['loser']['penalty']} HXC", inline=False)
+        result_embed.set_footer(text="HexxaBot V7")
+        if getattr(self, "message", None):
             try:
                 await self.message.edit(embed=result_embed, view=None)
-            except Exception as e:
-                logger.error(f"Error updating battle message: {e}")
-        
-        # Remove from active battles
-        for p in self.game.players:
-            active_battles.pop(p.user.id, None)
+            except (discord.NotFound, discord.HTTPException):
+                logger.warning("Could not update completed battle message")
+        for player in self.game.players:
+            active_battles.pop(player.user.id, None)
 
     async def bot_turn(self):
         if not self.game.running:
@@ -726,7 +661,7 @@ def setup(bot, supabase):
             await interaction.followup.send("This command can only be used in a server.")
             return
         try:
-            leaderboard_data = get_battle_leaderboard(supabase, guild_id, 10)
+            leaderboard_data = await run_db(get_battle_leaderboard, supabase, guild_id, 10)
             if not leaderboard_data:
                 await interaction.followup.send("No one has played Battle yet!")
                 return

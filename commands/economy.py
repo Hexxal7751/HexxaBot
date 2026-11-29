@@ -1,7 +1,9 @@
+import asyncio
 import discord
 from discord import app_commands
 import logging
 from utils.database import get_user_balance, update_user_balance, get_economy_leaderboard, can_claim_reward, claim_reward
+from utils.database import run_db
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +17,7 @@ def setup(bot, supabase):
         """Check HXC balance for yourself or another user."""
         try:
             target_user = user if user else interaction.user
-            user_data = get_user_balance(supabase, str(target_user.id))
+            user_data = await run_db(get_user_balance, supabase, str(target_user.id))
             
             if not user_data:
                 await interaction.response.send_message("❌ Error retrieving balance data.", ephemeral=True)
@@ -93,7 +95,7 @@ def setup(bot, supabase):
                 await interaction.response.send_message("❌ Limit must be between 1 and 25.", ephemeral=True)
                 return
                 
-            leaderboard_data = get_economy_leaderboard(supabase, limit)
+            leaderboard_data = await run_db(get_economy_leaderboard, supabase, limit)
             
             if not leaderboard_data:
                 await interaction.response.send_message("❌ No economy data found.", ephemeral=True)
@@ -138,7 +140,7 @@ def setup(bot, supabase):
             user_id = str(interaction.user.id)
             
             # Check if user can claim
-            can_claim, time_left, current_streak = can_claim_reward(supabase, user_id, "daily")
+            can_claim, time_left, current_streak = await run_db(can_claim_reward, supabase, user_id, "daily")
             
             if not can_claim:
                 embed = discord.Embed(
@@ -161,7 +163,7 @@ def setup(bot, supabase):
                 return
             
             # Claim the reward
-            success, reward_amount, new_streak = claim_reward(supabase, user_id, "daily")
+            success, reward_amount, new_streak = await run_db(claim_reward, supabase, user_id, "daily")
             
             if success:
                 embed = discord.Embed(
@@ -210,7 +212,7 @@ def setup(bot, supabase):
             user_id = str(interaction.user.id)
             
             # Check if user can claim
-            can_claim, time_left, current_streak = can_claim_reward(supabase, user_id, "monthly")
+            can_claim, time_left, current_streak = await run_db(can_claim_reward, supabase, user_id, "monthly")
             
             if not can_claim:
                 embed = discord.Embed(
@@ -233,7 +235,7 @@ def setup(bot, supabase):
                 return
             
             # Claim the reward
-            success, reward_amount, new_streak = claim_reward(supabase, user_id, "monthly")
+            success, reward_amount, new_streak = await run_db(claim_reward, supabase, user_id, "monthly")
             
             if success:
                 embed = discord.Embed(
@@ -282,7 +284,7 @@ def setup(bot, supabase):
             user_id = str(interaction.user.id)
             
             # Check if user can claim
-            can_claim, time_left, current_streak = can_claim_reward(supabase, user_id, "yearly")
+            can_claim, time_left, current_streak = await run_db(can_claim_reward, supabase, user_id, "yearly")
             
             if not can_claim:
                 embed = discord.Embed(
@@ -305,7 +307,7 @@ def setup(bot, supabase):
                 return
             
             # Claim the reward
-            success, reward_amount, new_streak = claim_reward(supabase, user_id, "yearly")
+            success, reward_amount, new_streak = await run_db(claim_reward, supabase, user_id, "yearly")
             
             if success:
                 embed = discord.Embed(

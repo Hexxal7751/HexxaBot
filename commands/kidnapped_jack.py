@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from discord import app_commands
-from utils.database import get_kidnapped_jack_stats, update_kidnapped_jack_stats, get_kidnapped_jack_leaderboard, create_kidnapped_jack_table
+from utils.database import get_kidnapped_jack_stats, update_kidnapped_jack_stats, get_kidnapped_jack_leaderboard, create_kidnapped_jack_table, run_db
 from collections import defaultdict
 
 logger = logging.getLogger(__name__)
@@ -267,6 +267,55 @@ class KidnappedJackGame:
             return time.time() - self.turn_start_time
         return 0
 
+class KidnappedJackPlayerInvite(discord.ui.View):
+    """A private, single-use invitation for a selected human player."""
+    def __init__(self, game_view, invited_user):
+        super().__init__(timeout=INVITE_TIMEOUT)
+        self.game_view = game_view
+        self.invited_user_id = invited_user.id
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.invited_user_id:
+            await interaction.response.send_message("This invitation was sent to another player.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Join lobby", style=discord.ButtonStyle.success, emoji="✅")
+    async def accept(self, interaction, button):
+        joined, message = await self.game_view.add_invited_player(interaction.user)
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content=message, embed=None, view=self)
+        self.stop()
+
+    @discord.ui.button(label="Decline", style=discord.ButtonStyle.danger, emoji="✖️")
+    async def decline(self, interaction, button):
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content="You declined the Kidnapped Jack invitation.", embed=None, view=self)
+        self.stop()
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(content="This Kidnapped Jack invitation has expired.", view=self)
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+
+class KidnappedJackInviteSelect(discord.ui.UserSelect):
+    def __init__(self, game_view):
+        super().__init__(placeholder="Invite specific server members…", min_values=1,
+                         max_values=min(9, MAX_PLAYERS - 1), row=0)
+        self.game_view = game_view
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.game_view.invite_selected_players(interaction, self.values)
+
+
 class KidnappedJackView(discord.ui.View):
     def __init__(self, game: KidnappedJackGame, supabase, channel, bot):
         super().__init__(timeout=None)
@@ -277,6 +326,7 @@ class KidnappedJackView(discord.ui.View):
         self.message = None
         self._turn_task = None
         self._timeout_task = None
+        self.stats_saved = False
         self._build_buttons()
         # Start timeout timer for game start (2 minutes)
         self._start_timeout_timer()
@@ -299,18 +349,17 @@ class KidnappedJackView(discord.ui.View):
             return
             
         if not self.game.game_started:
-            # Game hasn't started yet - clean layout
+            # Host can target members; regular members can still use the public join button.
             if len(self.game.players) < MAX_PLAYERS:
-                join_button = discord.ui.Button(label="➕ Join Game", style=discord.ButtonStyle.primary, custom_id="join")
+                self.add_item(KidnappedJackInviteSelect(self))
+                join_button = discord.ui.Button(label="➕ Join Game", style=discord.ButtonStyle.primary, custom_id="join", row=1)
                 join_button.callback = self.join_game_callback
                 self.add_item(join_button)
-            
             if len(self.game.players) >= MIN_PLAYERS:
-                start_button = discord.ui.Button(label="🎮 Start Game", style=discord.ButtonStyle.success, custom_id="start")
+                start_button = discord.ui.Button(label="🎮 Start Game", style=discord.ButtonStyle.success, custom_id="start", row=1)
                 start_button.callback = self.start_game_callback
                 self.add_item(start_button)
-            
-            leave_button = discord.ui.Button(label="❌ Leave", style=discord.ButtonStyle.danger, custom_id="leave")
+            leave_button = discord.ui.Button(label="❌ Leave", style=discord.ButtonStyle.danger, custom_id="leave", row=2)
             leave_button.callback = self.leave_game_callback
             self.add_item(leave_button)
             
@@ -365,10 +414,14 @@ class KidnappedJackView(discord.ui.View):
         self.game.deal_cards()
         self._build_buttons()
         await self.update_message(interaction)
+        self._start_bot_turns()
     
     async def join_game_callback(self, interaction: discord.Interaction):
         if interaction.user.id in [p.user.id for p in self.game.players]:
             await interaction.response.send_message("You're already in this game!", ephemeral=True)
+            return
+        if not interaction.user.bot and interaction.user.id in active_games:
+            await interaction.response.send_message("You're already participating in another game.", ephemeral=True)
             return
         
         if len(self.game.players) >= MAX_PLAYERS:
@@ -386,6 +439,110 @@ class KidnappedJackView(discord.ui.View):
         self._build_buttons()
         await self.update_message(interaction)
     
+    async def add_invited_player(self, user):
+        """Add an accepted human invite to this lobby, without adding duplicates."""
+        if self.game.game_started or self.game.game_over:
+            return False, "This lobby is no longer accepting players."
+        if any(p.user.id == user.id for p in self.game.players):
+            return False, "You're already in this game."
+        if not user.bot and user.id in active_games:
+            return False, "You're already participating in another game."
+        if len(self.game.players) >= MAX_PLAYERS:
+            return False, "The game is full."
+        self.game.players.append(KidnappedJackPlayer(user))
+        if not user.bot:
+            active_games[user.id] = self.game
+        self.game.game_history.append(f"{user.mention} joined by invitation")
+        self._build_buttons()
+        if self.message:
+            await self.message.edit(embed=self.create_embed(), view=self)
+        return True, "You joined the Kidnapped Jack lobby! Return to the game channel."
+
+    async def invite_selected_players(self, interaction: discord.Interaction, users):
+        if self.game.game_started or self.game.game_over:
+            return await interaction.response.send_message("This lobby is no longer accepting players.", ephemeral=True)
+        if interaction.user.id != self.game.players[0].user.id:
+            return await interaction.response.send_message("Only the lobby host can invite selected members.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        added_bots = []
+        invited_humans = []
+        skipped = []
+        for user in users:
+            if user.id == self.game.players[0].user.id or any(p.user.id == user.id for p in self.game.players):
+                skipped.append(user.display_name)
+                continue
+            if not user.bot and user.id in active_games:
+                skipped.append(f"{user.display_name} (already in a game)")
+                continue
+            if len(self.game.players) >= MAX_PLAYERS:
+                skipped.append(f"{user.display_name} (lobby full)")
+                continue
+            if user.bot:
+                self.game.players.append(KidnappedJackPlayer(user))
+                added_bots.append(user)
+            else:
+                invited_humans.append(user)
+        self._build_buttons()
+        if self.message:
+            await self.message.edit(embed=self.create_embed(), view=self)
+        for user in invited_humans:
+            invite_view = KidnappedJackPlayerInvite(self, user)
+            invite_embed = discord.Embed(
+                title="🃏 Kidnapped Jack invitation",
+                description=(f"{self.game.players[0].user.mention} invited you to join a Kidnapped Jack lobby in **{self.channel.guild.name}**.\n"
+                             f"Open the game in {self.channel.mention} after accepting. This invitation expires in {INVITE_TIMEOUT} seconds."),
+                color=discord.Color.purple()
+            )
+            try:
+                invite_view.message = await user.send(embed=invite_embed, view=invite_view)
+            except discord.Forbidden:
+                invite_view.message = await self.channel.send(content=f"{user.mention} — you've been invited to join the Kidnapped Jack lobby.", embed=invite_embed, view=invite_view)
+        parts = []
+        if added_bots: parts.append(f"Added {len(added_bots)} bot(s) directly to the lobby")
+        if invited_humans: parts.append(f"Sent {len(invited_humans)} human invitation(s)")
+        if skipped: parts.append(f"Skipped: {', '.join(skipped[:5])}")
+        summary = ". ".join(parts) or "No new players were added."
+        await interaction.followup.send(summary, ephemeral=True)
+
+    def _start_bot_turns(self):
+        if self._turn_task and not self._turn_task.done():
+            return
+        self._turn_task = asyncio.create_task(self._run_bot_turns())
+
+    async def _run_bot_turns(self):
+        """Automatically play turns for bot members added to the lobby."""
+        try:
+            while self.game.game_started and not self.game.game_over and self.game.get_current_player().user.bot:
+                await asyncio.sleep(random.uniform(1.0, 1.8))
+                if self.game.game_over:
+                    break
+                current = self.game.get_current_player()
+                if not current.user.bot:
+                    break
+                candidates = [i for i, player in enumerate(self.game.players)
+                              if player is not current and not player.eliminated and player.hand]
+                if not candidates:
+                    self.game.game_over = True
+                    break
+                # Bot tries to avoid predictable target patterns by selecting among active opponents.
+                target_index = random.choice(candidates)
+                success, _ = self.game.draw_card(target_index)
+                if not success:
+                    await asyncio.sleep(0.2)
+                    continue
+                self._build_buttons()
+                if self.message:
+                    await self.message.edit(embed=self.create_embed(), view=self)
+                if self.game.game_over:
+                    await self.finish_game()
+                    return
+            if self.game.game_over:
+                await self.finish_game()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Kidnapped Jack bot turn failed")
+
     async def leave_game_callback(self, interaction: discord.Interaction):
         if interaction.user.id not in [p.user.id for p in self.game.players]:
             await interaction.response.send_message("You're not in this game!", ephemeral=True)
@@ -480,6 +637,8 @@ class KidnappedJackView(discord.ui.View):
             # Check if game ended and update stats
             if self.game.game_over:
                 await self.finish_game()
+            else:
+                self._start_bot_turns()
         else:
             await interaction.followup.send(message, ephemeral=True)
     
@@ -505,17 +664,18 @@ class KidnappedJackView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         
         # Create a new game with the same players
-        new_game = KidnappedJackGame(self.game.players, self.game.jack_nickname)
+        new_game = KidnappedJackGame([KidnappedJackPlayer(p.user) for p in self.game.players], self.game.jack_nickname)
         new_view = KidnappedJackView(new_game, self.supabase, self.channel, self.bot)
         
         # Clear old game state for all players
         for player in self.game.players:
-            if player.user.id in active_games:
-                del active_games[player.user.id]
+            if not player.user.bot:
+                active_games.pop(player.user.id, None)
         
-        # Add all players to active games for the new game
+        # Bots do not reserve a human user's active-game slot.
         for player in new_game.players:
-            active_games[player.user.id] = new_game
+            if not player.user.bot:
+                active_games[player.user.id] = new_game
         
         # Send new game message
         try:
@@ -580,7 +740,7 @@ class KidnappedJackView(discord.ui.View):
                     description="⏰ **Game Timed Out!**\n\nNot enough players joined within 2 minutes.\nUse `/kidnapped-jack` to start a new game!",
                     color=discord.Color.red()
                 )
-                embed.set_footer(text="Game timed out after 2 minutes")
+                embed.set_footer(text="Game timed out after 2 minutes • HexxaBot V7")
                 
                 if self.message:
                     await self.message.edit(embed=embed, view=None)
@@ -595,9 +755,10 @@ class KidnappedJackView(discord.ui.View):
             self._timeout_task.cancel()
     
     async def finish_game(self):
-        """Finish the game and update stats"""
-        if not self.game.game_over:
+        """Finish the game and persist each human player's stats once."""
+        if not self.game.game_over or self.stats_saved:
             return
+        self.stats_saved = True
         
         # Update stats for all players
         guild_id = self.channel.guild.id
@@ -622,32 +783,26 @@ class KidnappedJackView(discord.ui.View):
             
             try:
                 if player.is_kidnapper:
-                    update_kidnapped_jack_stats(
-                        self.supabase, 
-                        guild_id, 
-                        str(player.user.id), 
-                        "kidnapper", 
-                        game_time,
-                        player.win_place
-                    )
+                    await run_db(update_kidnapped_jack_stats, self.supabase, guild_id,
+                                 str(player.user.id), "kidnapper", game_time, player.win_place)
                 else:
-                    update_kidnapped_jack_stats(
-                        self.supabase, 
-                        guild_id, 
-                        str(player.user.id), 
-                        "escape", 
-                        game_time,
-                        player.win_place
-                    )
+                    await run_db(update_kidnapped_jack_stats, self.supabase, guild_id,
+                                 str(player.user.id), "escape", game_time, player.win_place)
             except Exception as e:
                 logger.error(f"Failed to update stats for {player.user.name}: {str(e)}")
         
         # Remove players from active games
         for player in self.game.players:
-            active_games.pop(player.user.id, None)
-            
-        # Disable all buttons
-        self.disable_all_buttons()
+            if not player.user.bot:
+                active_games.pop(player.user.id, None)
+
+        # Rebuild the finished view so the rematch button remains usable.
+        self._build_buttons()
+        if self.message:
+            try:
+                await self.message.edit(embed=self.create_embed(), view=self)
+            except (discord.NotFound, discord.HTTPException):
+                logger.warning("Could not refresh finished Kidnapped Jack game message")
     
     async def update_message(self, interaction: discord.Interaction = None):
         embed = self.create_embed()
@@ -813,7 +968,7 @@ class KidnappedJackView(discord.ui.View):
             )
             
             # Add join instructions
-            embed.set_footer(text="🔵 Click 'Join Game' to play!")
+            embed.set_footer(text="🔵 Click 'Join Game' to play! • HexxaBot V7")
             
         elif not self.game.game_over:
             # Game in progress
@@ -884,7 +1039,7 @@ class KidnappedJackView(discord.ui.View):
                 )
             
             # Add footer with instructions
-            embed.set_footer(text="🔵 Click on a player button to draw from them - Choose wisely!")
+            embed.set_footer(text="🔵 Choose a player to draw from • HexxaBot V7")
             
         else:  # Game over
             if hasattr(self.game, 'winners') and self.game.winners:
@@ -950,7 +1105,7 @@ class KidnappedJackView(discord.ui.View):
             )
             
             # Add footer with rematch instructions
-            embed.set_footer(text="🔄 Click 'Rematch' to play again with the same players!")
+            embed.set_footer(text="🔄 Click 'Rematch' to play again • HexxaBot V7")
         
         return embed
 
@@ -995,7 +1150,7 @@ def setup(bot, supabase):
         guild_id = interaction.guild_id
         
         try:
-            stats = get_kidnapped_jack_stats(supabase, guild_id, str(target_user.id))
+            stats = await run_db(get_kidnapped_jack_stats, supabase, guild_id, str(target_user.id))
             
             if not stats:
                 stats = {"games_played": 0, "escapes": 0, "kidnapper_count": 0}
@@ -1045,7 +1200,7 @@ def setup(bot, supabase):
         guild_id = interaction.guild_id
         
         try:
-            leaderboard_data = get_kidnapped_jack_leaderboard(supabase, guild_id, 10)
+            leaderboard_data = await run_db(get_kidnapped_jack_leaderboard, supabase, guild_id, 10)
             
             if not leaderboard_data:
                 await interaction.followup.send("No one has played The Kidnapped Jack yet!")

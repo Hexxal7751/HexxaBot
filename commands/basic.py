@@ -513,12 +513,11 @@ def setup(bot):
                 title="📖 HexxaBot Game Guide",
                 description=(
                     "Want detailed rules, commands & strategies for every game?\n\n"
-                    "👉 **Visit the online guide:** [HexxaBot Systems Guide](https://hexxabot.netlify.app/guide)\n\n\n"
+                    "👉 **Visit the online guide:** [HexxaBot V7 Game Guide](https://hexxabot.onrender.com/#games)\n\n\n"
                 ),
                 color=discord.Color.blue()
             )
-            embed.set_thumbnail(url="https://hexxabot.netlify.app/logo.jpg")
-            embed.set_footer(text="Have fun and good luck!\nHexxaBot V6")
+            embed.set_footer(text="Have fun and good luck!\nHexxaBot V7")
             await interaction.response.send_message(embed=embed, ephemeral=True)
         except Exception as e:
             logger.error(f"Error in help command: {str(e)}")

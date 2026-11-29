@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero section-wrap">
+  <div class="hero-copy reveal">
+    <div class="eyebrow"><span class="eyebrow-dot"></span> THE DISCORD COMMUNITY SIDEKICK <span class="eyebrow-version">V7.0.0</span></div>
+    <h1>Your server.<br><span class="gradient-text">Your next game.</span></h1>
+    <p class="hero-lede">Turn everyday chat into a place to play. Challenge friends, take on HexxaBot, build a career and grow your server economy — all without leaving Discord.</p>
+    <div class="hero-actions">
+      <a class="button button-primary" href="https://discord.com/oauth2/authorize?client_id=1341385769692168243" target="_blank" rel="noopener">Invite HexxaBot <span>↗</span></a>
+      <a class="button button-ghost" href="#games">Explore the games <span>↓</span></a>
+    </div>
+    <div class="hero-meta"><span class="status-indicator" data-live-status><i></i><b>Checking bot status…</b></span><span class="meta-separator"></span><span>Made for Discord servers</span></div>
+  </div>
+  <div class="hero-art reveal" aria-label="HexxaBot game preview">
+    <div class="art-glow"></div>
+    <div class="game-window">
+      <div class="window-top"><div class="window-dots"><i></i><i></i><i></i></div><span>HEXXABOT / ARCADE</span><span class="window-online">● LIVE</span></div>
+      <div class="window-content">
+        <div class="window-label">TODAY'S MATCH</div>
+        <div class="match-title">Tic Tac Toe <span>1v1</span></div>
+        <div class="match-players"><div class="player-chip"><span class="player-avatar avatar-cyan">X</span><span><b>You</b><small>YOUR MOVE</small></span></div><div class="versus">VS</div><div class="player-chip"><span class="player-avatar avatar-violet">H</span><span><b>HexxaBot</b><small>AI OPPONENT</small></span></div></div>
+        <div class="preview-board" aria-hidden="true"><span class="x">×</span><span></span><span class="o">○</span><span></span><span class="x">×</span><span></span><span class="o">○</span><span></span><span class="x">×</span></div>
+        <div class="window-foot"><span>✦ BOT OPPONENTS IN V7</span><span>ROUND 04</span></div>
+      </div>
+    </div>
+    <div class="floating-card float-one"><span class="float-icon">🎴</span><span><b>Flip &amp; Find</b><small>Remember every move</small></span></div>
+    <div class="floating-card float-two"><span class="float-icon">🪙</span><span><b>HXC Economy</b><small>Play. Earn. Level up.</small></span></div>
+    <div class="hero-orbit orbit-one"></div><div class="hero-orbit orbit-two"></div>
+  </div>
+</section>
+
+<section class="quick-stats section-wrap reveal" id="features">
+  <div class="quick-stat"><span class="stat-symbol">🎮</span><div><strong>6</strong><small>mini-games</small></div></div>
+  <div class="quick-stat"><span class="stat-symbol">🤖</span><div><strong>Bot</strong><small>opponents in V7</small></div></div>
+  <div class="quick-stat"><span class="stat-symbol">🏆</span><div><strong>Live</strong><small>server leaderboards</small></div></div>
+  <div class="quick-stat"><span class="stat-symbol">💼</span><div><strong>Career</strong><small>and economy system</small></div></div>
+</section>
+
+<section class="section-wrap feature-section reveal">
+  <div class="section-heading"><div><span class="section-kicker">MORE THAN A GAME BOT</span><h2>A little something<br><span class="gradient-text">for every member.</span></h2></div><p>Quick rounds for casual players. Progression systems for the grinders. Community moments for everyone.</p></div>
+  <div class="feature-grid">
+    <article class="feature-card feature-large"><div class="feature-icon icon-purple">♟</div><span class="card-index">01 / PLAY</span><h3>Games that bring<br>people together.</h3><p>Challenge a server member or test your skills against a bot opponent in supported games. Each match is built around simple Discord interactions.</p><a href="#games" class="text-link">Explore all games <span>→</span></a><div class="feature-decoration deco-grid"></div></article>
+    <article class="feature-card"><div class="feature-icon icon-cyan">📈</div><span class="card-index">02 / PROGRESS</span><h3>Stats worth<br>coming back for.</h3><p>Track wins, losses, streaks and server leaderboards across the games you play.</p><div class="mini-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></article>
+    <article class="feature-card"><div class="feature-icon icon-orange">💼</div><span class="card-index">03 / BUILD</span><h3>Work your way<br>up the ladder.</h3><p>Take interviews, work timed challenges, earn experience and build your HXC balance.</p><div class="career-pills"><span>JOBS</span><span>XP</span><span>HXC</span></div></article>
+    <article class="feature-card feature-wide"><div class="feature-icon icon-green">🛡</div><div><span class="card-index">04 / V7 FOUNDATION</span><h3>A smoother experience, behind the scenes.</h3><p>V7 moves synchronous database work off Discord's event loop and uses atomic database updates for shared counters and balances. The result is a safer foundation when activity overlaps or more than one bot instance is running.</p></div><div class="pulse-ring"></div></article>
+  </div>
+</section>
+
+<section class="games-section" id="games">
+  <div class="section-wrap">
+    <div class="section-heading reveal"><div><span class="section-kicker">THE ARCADE</span><h2>Pick your <span class="gradient-text">next match.</span></h2></div><p>Six different ways to keep the chat moving. Filter by style or search for a game.</p></div>
+    <div class="game-tools reveal"><div class="filter-tabs" role="group" aria-label="Filter games"><button class="filter-tab active" data-filter="all" type="button">All games</button><button class="filter-tab" data-filter="strategy" type="button">Strategy</button><button class="filter-tab" data-filter="quick" type="button">Quick play</button><button class="filter-tab" data-filter="party" type="button">Party</button></div><label class="game-search"><span>⌕</span><input id="game-search" type="search" placeholder="Find a game…" aria-label="Search games"></label></div>
+    <div class="games-grid" id="games-grid">
+      <article class="game-card reveal" data-category="quick strategy" data-search="tic tac toe noughts crosses strategy bot"><div class="game-card-top"><span class="game-emoji emoji-cyan">⭕</span><span class="game-type">STRATEGY · 2 PLAYERS</span></div><h3>Tic Tac Toe</h3><p>A familiar 3×3 showdown. Challenge a human opponent or take on HexxaBot's minimax-powered AI.</p><div class="game-tags"><span>Bot opponent</span><span>Stats</span></div><code>/tictactoe</code></article>
+      <article class="game-card reveal" data-category="strategy" data-search="flip find memory cards matching bot"><div class="game-card-top"><span class="game-emoji emoji-violet">🎴</span><span class="game-type">MEMORY · 2 PLAYERS</span></div><h3>Flip &amp; Find</h3><p>Match hidden pairs, remember revealed cards and outscore your opponent across four difficulty levels.</p><div class="game-tags"><span>Bot memory</span><span>4 difficulties</span></div><code>/flipnfind</code></article>
+      <article class="game-card reveal" data-category="party" data-search="kidnapped jack old maid cards multiplayer party"><div class="game-card-top"><span class="game-emoji emoji-orange">🃏</span><span class="game-type">PARTY · 2–10 PLAYERS</span></div><h3>The Kidnapped Jack</h3><p>Invite specific server members, add bots directly to the lobby and avoid being left with the Jack.</p><div class="game-tags"><span>Targeted invites</span><span>Bot seats</span></div><code>/kidnapped-jack</code></article>
+      <article class="game-card reveal" data-category="quick" data-search="rock paper scissors rps luck quick"><div class="game-card-top"><span class="game-emoji emoji-pink">✂️</span><span class="game-type">QUICK PLAY</span></div><h3>Rock Paper Scissors</h3><p>A fast classic with simple choices, match results, personal stats and a server leaderboard.</p><div class="game-tags"><span>Instant rounds</span><span>Stats</span></div><code>/rps</code></article>
+      <article class="game-card reveal" data-category="strategy quick" data-search="guess number logic higher lower puzzle"><div class="game-card-top"><span class="game-emoji emoji-green">🔢</span><span class="game-type">PUZZLE · SOLO</span></div><h3>Guess Number</h3><p>Find the secret number from 1 to 100 in ten guesses or fewer. Use higher/lower hints to narrow it down.</p><div class="game-tags"><span>10 attempts</span><span>Stats</span></div><code>/guess-num</code></article>
+      <article class="game-card reveal" data-category="strategy" data-search="battle rpg combat turn based player versus player bot"><div class="game-card-top"><span class="game-emoji emoji-orange">⚔️</span><span class="game-type">COMBAT · 1V1</span></div><h3>Battle</h3><p>A turn-based fight with attacks, defence, healing and multiple game modes. Bots can join the fight too.</p><div class="game-tags"><span>Bot opponents</span><span>6 modes</span></div><code>/battle</code></article>
+    </div>
+    <p class="empty-games" id="empty-games" hidden>No games match that search. Try another name or filter.</p>
+  </div>
+</section>
+
+<section class="section-wrap commands-section reveal">
+  <div class="command-panel"><div class="command-copy"><span class="section-kicker">READY WHEN YOU ARE</span><h2>Bring HexxaBot<br><span class="gradient-text">into your server.</span></h2><p>Invite the bot, grant the requested Discord permissions and start exploring the commands.</p><a class="button button-primary" href="https://discord.com/oauth2/authorize?client_id=1341385769692168243" target="_blank" rel="noopener">Add to Discord <span>↗</span></a></div><div class="command-list"><div><span class="command-dot dot-cyan"></span><code>/help</code><small>Browse commands</small></div><div><span class="command-dot dot-violet"></span><code>/job</code><small>Explore careers</small></div><div><span class="command-dot dot-orange"></span><code>/work</code><small>Take a work challenge</small></div><div><span class="command-dot dot-green"></span><code>/balance</code><small>Check your HXC</small></div><div><span class="command-dot dot-pink"></span><code>/daily</code><small>Claim your daily reward</small></div></div></div>
+</section>
+{% endblock %}

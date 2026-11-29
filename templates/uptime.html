@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="status-hero section-wrap"><span class="section-kicker">SYSTEM MONITOR</span><h1>Live service<br><span class="gradient-text">status.</span></h1><p>Current health of the HexxaBot web process and Discord connection. This page refreshes automatically.</p></section>
+<section class="section-wrap status-dashboard">
+  <div class="status-overview reveal"><div><span class="status-eyebrow">CURRENT STATE</span><h2 id="status-title">Checking service…</h2><p id="status-description">Contacting the live status endpoint.</p></div><div class="status-light" id="status-light"><i></i><span id="status-label">CHECKING</span></div></div>
+  <div class="status-metrics reveal">
+    <article class="metric-card"><span>PROCESS UPTIME</span><strong id="uptime-value">—</strong><small>Since this deployment started</small></article>
+    <article class="metric-card"><span>DISCORD HEARTBEAT</span><strong id="discord-latency">—</strong><small>Gateway latency reported by Discord.py</small></article>
+    <article class="metric-card"><span>HTTP SELF-PING</span><strong id="http-latency">—</strong><small>Last successful internal check</small></article>
+    <article class="metric-card"><span>DATABASE CHECK</span><strong id="database-state">Not checked</strong><small>Background Supabase connectivity check</small></article>
+  </div>
+  <div class="status-details reveal"><div><span>Last updated</span><b id="checked-at">—</b></div><div><span>Deployment started</span><b id="started-at">—</b></div><div><span>Bot connection</span><b id="bot-state">—</b></div><div><span>Version</span><b>V7.0.0</b></div></div>
+  <p class="status-disclaimer">This page shows live process-level checks for the current deployment. It does not calculate rolling 24-hour or 30-day uptime and is not an SLA. A redeploy resets the process uptime timer.</p>
+</section>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/uptime.js') }}" defer></script>{% endblock %}

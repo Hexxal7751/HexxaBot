@@ -1,469 +1,423 @@
-import discord
-import random
+"""Flip & Find for HexxaBot V7, including a memory-based bot opponent."""
 import asyncio
 import logging
+import random
 import time
+import discord
 from discord import app_commands
-from utils.database import get_flipnfind_stats, update_flipnfind_stats, get_flipnfind_leaderboard, create_flipnfind_table
-from collections import defaultdict
+from utils.database import get_flipnfind_stats, update_flipnfind_stats, get_flipnfind_leaderboard, run_db
 
 logger = logging.getLogger(__name__)
-
-# Game state storage
 active_games = {}
-
-# Constants
-GRID_SIZE = 4  # 4x4 grid = 8 pairs
-CARD_EMOJIS = ["🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔", "🦄", "🐙", "🦉", "🦖", "🦕", "🦋", "🐲", "🦓", "🦒", "🦛", "🦘", "🦡", "🦦", "🦥", "🦨", "🦩", "🦚", "🦜", "🦢", "🦩", "🦚", "🦜"]
-TURN_TIMEOUT = 30  # Increased for better UX
-TIMED_MODE_DURATION = 90  # Increased for more fun
 INVITE_TIMEOUT = 60
-STAR_CARD_EMOJI = "⭐"
-
-# Cooldown tracking
-default_cooldowns = defaultdict(float)
-
-# --- Only the relevant changes are shown below ---
-# 1. Update constants and difficulty definitions
 DIFFICULTY_CONFIG = {
-    "easy": {"grid": 4, "timed": False, "time_limit": None},
-    "medium": {"grid": 4, "timed": True, "time_limit": 90},
-    "hard": {"grid": 5, "timed": False, "time_limit": None},
-    "extreme": {"grid": 5, "timed": True, "time_limit": 120},
+    "easy": {"grid": 4, "time_limit": None, "pairs": 8},
+    "medium": {"grid": 4, "time_limit": 90, "pairs": 8},
+    "hard": {"grid": 5, "time_limit": None, "pairs": 12},
+    "extreme": {"grid": 5, "time_limit": 120, "pairs": 12},
 }
+SYMBOLS = ["🍎", "🍋", "🍇", "🍒", "🥝", "🍉", "🍓", "🥥", "🍍", "🥑", "🍑", "🫐"]
+STAR = "⭐"
 
-class FlipnFindGame:
-    def __init__(self, p1, p2, difficulty="easy"):
-        config = DIFFICULTY_CONFIG[difficulty]
+
+class FlipGame:
+    def __init__(self, p1, p2, difficulty):
         self.players = [p1, p2]
+        self.difficulty = difficulty
+        self.config = DIFFICULTY_CONFIG[difficulty]
+        values = SYMBOLS[:self.config["pairs"]] * 2
+        if self.config["grid"] == 5:
+            values.append(STAR)
+        random.shuffle(values)
+        self.cards = values
+        self.matched = set()
+        self.revealed = set()
         self.scores = {p1.id: 0, p2.id: 0}
         self.star_cards = {p1.id: 0, p2.id: 0}
-        self.current_player = p1
-        self.difficulty = difficulty
-        self.grid_size = config["grid"]
-        self.timed = config["timed"]
-        self.time_limit = config["time_limit"]
-        self.winner = None
-        self.running = True
-        self.start_time = time.time()
+        self.known = {p1.id: {}, p2.id: {}}
+        self.turn = 0
+        self.first_pick = None
         self.turns = 0
-        self.board = self._create_board()
-        self.first_selection = None
-        self.is_processing = False
-        self.last_action_desc = "The game has started!"
+        self.started = time.monotonic()
+        self.deadline = self.started + self.config["time_limit"] if self.config["time_limit"] else None
+        self.finished = False
+        self.winner = None
+        self.reason = None
+        self.locked = False
 
-    def _create_board(self):
-        total_cells = self.grid_size * self.grid_size
-        pair_count = total_cells // 2
-        emojis = random.sample(CARD_EMOJIS, pair_count) * 2
-        # Only add star card in Hard/Extreme (5x5)
-        if self.grid_size == 5:
-            emojis.append(STAR_CARD_EMOJI)
-        random.shuffle(emojis)
-        board = []
-        for r in range(self.grid_size):
-            row = []
-            for c in range(self.grid_size):
-                emoji = emojis.pop()
-                row.append({'emoji': emoji, 'revealed': False, 'matched': False, 'star_claimed': False})
-            board.append(row)
-        return board
+    @property
+    def current(self): return self.players[self.turn]
+    @property
+    def size(self): return self.config["grid"]
+    @property
+    def elapsed(self): return time.monotonic() - self.started
+    @property
+    def remaining(self): return max(0, int(self.deadline - time.monotonic())) if self.deadline else None
 
-    def flip_card(self, row, col):
-        card = self.board[row][col]
-        if card['revealed'] or card['matched'] or card.get('star_claimed', False):
-            return None
-        card['revealed'] = True
-        # Only process star card in Hard/Extreme
-        if self.grid_size == 5 and card['emoji'] == STAR_CARD_EMOJI:
-            card['star_claimed'] = True
-            self.star_cards[self.current_player.id] += 1
-            self.last_action_desc = f"🌟 {self.current_player.mention} found the Star Card! Turn ends."
-            return "star_card"
-        if not self.first_selection:
-            self.first_selection = (row, col)
-            self.last_action_desc = f"{self.current_player.mention} flipped a card. What's the match?"
-            return "first_card"
+    def face_up(self, index): return index in self.matched or index in self.revealed
+
+    def embed(self):
+        rows = []
+        for r in range(self.size):
+            cells = []
+            for c in range(self.size):
+                i = r * self.size + c
+                cells.append(self.cards[i] if self.face_up(i) else "▧")
+            rows.append(" ".join(cells))
+        desc = "\n".join(f"`{i+1:02}` {row}" for i, row in enumerate(rows))
+        embed = discord.Embed(title="🎴 Flip & Find", description=f"**{self.difficulty.title()} mode** · {self.size}×{self.size}\n```\n{desc}\n```", color=discord.Color.purple())
+        embed.add_field(name=f"{getattr(self.players[0], 'display_name', getattr(self.players[0], 'name', 'Player'))}", value=f"⭐ {self.scores[self.players[0].id]} points", inline=True)
+        embed.add_field(name=f"{getattr(self.players[1], 'display_name', getattr(self.players[1], 'name', 'Player'))}", value=f"⭐ {self.scores[self.players[1].id]} points", inline=True)
+        if self.finished:
+            if self.winner: embed.add_field(name="Winner", value=f"🏆 {self.winner.mention}", inline=False)
+            else: embed.add_field(name="Result", value=self.reason or "Game ended", inline=False)
         else:
-            self.turns += 1
-            return self.check_match(row, col)
-
-    def check_match(self, r2, c2):
-        r1, c1 = self.first_selection
-        card1 = self.board[r1][c1]
-        card2 = self.board[r2][c2]
-        if card1['emoji'] == card2['emoji']:
-            card1['matched'] = True
-            card2['matched'] = True
-            self.scores[self.current_player.id] += 1
-            self.first_selection = None
-            self.last_action_desc = f"🎉 **Match found!** {self.current_player.mention} gets another turn."
-            if self.is_game_over():
-                self.end_game()
-            return "match"
-        else:
-            self.last_action_desc = f"❌ **No match!** It's now the other player's turn."
-            return "no_match"
-
-    def hide_cards(self, r2, c2):
-        r1, c1 = self.first_selection
-        self.board[r1][c1]['revealed'] = False
-        self.board[r2][c2]['revealed'] = False
-        self.first_selection = None
-
-    def next_turn(self):
-        self.current_player = self.players[1] if self.current_player == self.players[0] else self.players[0]
-
-    def is_game_over(self):
-        for row in self.board:
-            for card in row:
-                if not card['matched'] and not card.get('star_claimed', False):
-                    return False
-        return True
-
-    def end_game(self, reason="completed"):
-        if not self.running: return
-        self.running = False
-        p1_score = self.scores[self.players[0].id]
-        p2_score = self.scores[self.players[1].id]
-        if p1_score > p2_score:
-            self.winner = self.players[0]
-        elif p2_score > p1_score:
-            self.winner = self.players[1]
-        else:
-            self.winner = None
-
-    def total_star_cards(self):
-        return self.star_cards[self.players[0].id] + self.star_cards[self.players[1].id]
-
-class FlipnFindView(discord.ui.View):
-    def __init__(self, game: FlipnFindGame, supabase, channel, bot):
-        super().__init__(timeout=None)
-        self.game = game
-        self.supabase = supabase
-        self.channel = channel
-        self.bot = bot
-        self.message = None
-        self._turn_event = asyncio.Event()
-        self._turn_loop_task = asyncio.create_task(self.turn_loop())
-        self._build_buttons()
-
-    def _build_buttons(self):
-        self.clear_items()
-        for r in range(self.game.grid_size):
-            for c in range(self.game.grid_size):
-                button = discord.ui.Button(style=discord.ButtonStyle.secondary, label="❓", row=r, custom_id=f"flip_{r}_{c}")
-                button.callback = self.button_callback
-                self.add_item(button)
-        # Place the quit button on the last row
-        quit_button = discord.ui.Button(label="Quit", style=discord.ButtonStyle.danger, row=self.game.grid_size if self.game.grid_size < 5 else 4, custom_id="quit")
-        quit_button.callback = self.quit_callback
-        self.add_item(quit_button)
-
-    def _update_buttons_state(self, disable_all=False):
-        for r in range(self.game.grid_size):
-            for c in range(self.game.grid_size):
-                idx = r * self.game.grid_size + c
-                button = self.children[idx]
-                card = self.game.board[r][c]
-                if card['matched']:
-                    button.style = discord.ButtonStyle.success
-                    button.label = card['emoji']
-                    button.disabled = True
-                elif card['revealed']:
-                    button.style = discord.ButtonStyle.primary
-                    button.label = card['emoji']
-                    button.disabled = True if disable_all else False
-                else:
-                    button.style = discord.ButtonStyle.secondary
-                    button.label = "❓"
-                    button.disabled = disable_all
-        # Quit button is always enabled unless game is over
-        self.children[-1].disabled = not self.game.running
-
-    async def update_view(self, interaction: discord.Interaction = None, timeout_left=None, disable_all=False):
-        embed = self.create_embed(timeout_left)
-        self._update_buttons_state(disable_all=disable_all)
-        try:
-            if interaction and not interaction.response.is_done():
-                await interaction.response.edit_message(embed=embed, view=self)
-            elif self.message:
-                await self.message.edit(embed=embed, view=self)
-        except discord.NotFound:
-            self.game.end_game("message_deleted")
-
-    def create_embed(self, timeout_left=None):
-        p1, p2 = self.game.players
-        embed = discord.Embed(title="🎴 Flip & Find", color=discord.Color.blue())
-        embed.description = self.game.last_action_desc
-        if self.game.grid_size == 5:
-            embed.add_field(name=f"__Player 1:__ {p1.display_name}", value=f"**Pairs: {self.game.scores[p1.id]}**\n🌟 Star Cards: {self.game.star_cards[p1.id]}", inline=True)
-            embed.add_field(name=f"__Player 2:__ {p2.display_name}", value=f"**Pairs: {self.game.scores[p2.id]}**\n🌟 Star Cards: {self.game.star_cards[p2.id]}", inline=True)
-        else:
-            embed.add_field(name=f"__Player 1:__ {p1.display_name}", value=f"**Pairs: {self.game.scores[p1.id]}**", inline=True)
-            embed.add_field(name=f"__Player 2:__ {p2.display_name}", value=f"**Pairs: {self.game.scores[p2.id]}**", inline=True)
-        embed.add_field(name="Grid Size", value=f"{self.game.grid_size}x{self.game.grid_size}", inline=True)
-        if self.game.running:
-            embed.add_field(name="Current Turn", value=self.game.current_player.mention, inline=False)
-            footer_text = f"Difficulty: {self.game.difficulty.title()} | Grid: {self.game.grid_size}x{self.game.grid_size}"
-            if self.game.timed:
-                footer_text += f" | Time Limit: {self.game.time_limit}s"
-            if timeout_left is not None:
-                footer_text += f" | Time left: {timeout_left}s ⏳"
-            embed.set_footer(text=footer_text)
-        else:
-            if self.game.winner:
-                embed.description = f"🎉 **{self.game.winner.mention} wins the game!**"
-            else:
-                embed.description = "🤝 **It's a tie!**"
-            embed.color = discord.Color.gold()
+            turn_text = f"{self.current.mention}'s turn" + (f" · {self.remaining}s left" if self.remaining is not None else "")
+            embed.add_field(name="Current turn", value=turn_text, inline=False)
+            embed.add_field(name="Cards left", value=str(len(self.cards) - len(self.matched)), inline=True)
+            embed.add_field(name="Moves", value=str(self.turns), inline=True)
+        embed.set_footer(text="HexxaBot V7 • Match pairs to score • A star card is worth a bonus point")
         return embed
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.game.current_player.id:
-            return True
-        elif interaction.data.get("custom_id") == "quit" and interaction.user.id in [p.id for p in self.game.players]:
-            return True
-        else:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
+    def remember_visible(self, player):
+        memory = self.known[player.id]
+        for index in self.revealed | self.matched:
+            memory[index] = self.cards[index]
+
+    def choose_bot_cards(self):
+        bot = self.current
+        available = [i for i in range(len(self.cards)) if i not in self.matched]
+        memory = {i: v for i, v in self.known[bot.id].items() if i in available}
+        # First choose two remembered identical cards, if any.
+        groups = {}
+        for idx, value in memory.items(): groups.setdefault(value, []).append(idx)
+        for value, indexes in groups.items():
+            if value != STAR and len(indexes) >= 2:
+                return indexes[0], indexes[1]
+        # Otherwise use one known card and probe an unknown card, or probe two unknown cards.
+        known_unmatched = [i for i in available if i in memory]
+        unknown = [i for i in available if i not in memory]
+        first = random.choice(known_unmatched) if known_unmatched else random.choice(unknown)
+        remaining = [i for i in available if i != first]
+        # Slightly smarter selection: if known pair partner not found, explore unknowns.
+        second = random.choice([i for i in remaining if i not in memory] or remaining)
+        return first, second
+
+
+class FlipInvite(discord.ui.View):
+    def __init__(self, opponent):
+        super().__init__(timeout=INVITE_TIMEOUT)
+        self.opponent = opponent
+        self.accepted = None
+        self.event = asyncio.Event()
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.opponent.id:
+            await interaction.response.send_message("This invitation is not for you.", ephemeral=True)
             return False
+        return True
 
-    async def turn_loop(self):
-        # For Medium/Extreme, also start a total game timer
-        total_timer_task = None
-        if self.game.timed:
-            total_timer_task = asyncio.create_task(self.total_game_timer())
-        while self.game.running:
-            self._turn_event.clear()
-            timeout = 30  # 30s per turn
-            try:
-                await asyncio.wait_for(self._turn_event.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                if not self.game.running: break
-                self.game.last_action_desc = f"⏰ {self.game.current_player.mention} ran out of time!"
-                other_player = self.game.players[1] if self.game.current_player == self.game.players[0] else self.game.players[0]
-                self.game.winner = other_player
-                self.game.end_game("timeout")
-                await self.finish_game()
-                break
-        if total_timer_task:
-            total_timer_task.cancel()
+    @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, emoji="✅")
+    async def accept(self, interaction, button):
+        self.accepted = True
+        for child in self.children: child.disabled = True
+        await interaction.response.edit_message(content="Challenge accepted. Starting the match!", embed=None, view=self)
+        self.event.set(); self.stop()
 
-    async def total_game_timer(self):
-        # Only for Medium/Extreme
-        await asyncio.sleep(self.game.time_limit)
-        if not self.game.running:
+    @discord.ui.button(label="Decline", style=discord.ButtonStyle.danger, emoji="✖️")
+    async def decline(self, interaction, button):
+        self.accepted = False
+        for child in self.children: child.disabled = True
+        await interaction.response.edit_message(content="Challenge declined.", embed=None, view=self)
+        self.event.set(); self.stop()
+
+    async def on_timeout(self):
+        for child in self.children: child.disabled = True
+        if self.message:
+            try: await self.message.edit(content="This Flip & Find invitation has expired.", embed=None, view=self)
+            except (discord.NotFound, discord.HTTPException): pass
+        self.stop()
+
+
+class FlipView(discord.ui.View):
+    def __init__(self, game, supabase, guild_id):
+        super().__init__(timeout=900)
+        self.game, self.supabase, self.guild_id = game, supabase, int(guild_id)
+        self.message = None
+        self.finished_saved = False
+        self.ai_task = None
+        self.timer_task = asyncio.create_task(self._timer())
+        self._build()
+
+    def _build(self):
+        self.clear_items()
+        for index, value in enumerate(self.game.cards):
+            visible = self.game.face_up(index)
+            label = value if visible else "?"
+            style = discord.ButtonStyle.success if index in self.game.matched else (discord.ButtonStyle.primary if index in self.game.revealed else discord.ButtonStyle.secondary)
+            disabled = self.game.finished or self.game.locked or visible
+            button = discord.ui.Button(label=label, style=style, row=index // self.game.size, custom_id=f"flip7_{index}", disabled=disabled)
+            async def callback(interaction, i=index): await self._pick(interaction, i)
+            button.callback = callback
+            self.add_item(button)
+        # A 5x5 board uses all 25 Discord components; a separate quit control would exceed the platform limit.
+        if self.game.size == 4:
+            quit_button = discord.ui.Button(label="Quit", style=discord.ButtonStyle.danger, row=4, disabled=self.game.finished)
+            quit_button.callback = self._quit
+            self.add_item(quit_button)
+
+    async def _edit(self):
+        self._build()
+        if self.message:
+            try: await self.message.edit(embed=self.game.embed(), view=self)
+            except (discord.NotFound, discord.HTTPException): pass
+
+    async def _pick(self, interaction, index):
+        g = self.game
+        if g.finished: return await interaction.response.send_message("This game has ended.", ephemeral=True)
+        if interaction.user.id != g.current.id: return await interaction.response.send_message("It's not your turn.", ephemeral=True)
+        if g.locked or index in g.matched or index in g.revealed: return await interaction.response.send_message("Choose a face-down card.", ephemeral=True)
+        g.revealed.add(index)
+        g.remember_visible(g.current)
+        if g.cards[index] == STAR:
+            scorer = g.current
+            g.matched.add(index)
+            g.scores[scorer.id] += 1
+            g.star_cards[scorer.id] += 1
+            g.turns += 1
+            g.turn = 1 - g.turn
+            if len(g.matched) == len(g.cards):
+                g.finished = True
+                p1, p2 = g.players
+                if g.scores[p1.id] > g.scores[p2.id]: g.winner = p1
+                elif g.scores[p2.id] > g.scores[p1.id]: g.winner = p2
+                else: g.reason = "It's a tie!"
+            await interaction.response.edit_message(embed=g.embed(), view=self)
+            await self._edit()
+            if g.finished: await self._finish()
+            elif g.current.bot: self.ai_task = asyncio.create_task(self._bot_turn())
             return
-        # Time's up! Decide winner by pairs
-        p1, p2 = self.game.players
-        s1 = self.game.scores[p1.id]
-        s2 = self.game.scores[p2.id]
-        if s1 > s2:
-            self.game.winner = p1
-        elif s2 > s1:
-            self.game.winner = p2
+        if g.first_pick is None:
+            g.first_pick = index
+            await interaction.response.edit_message(embed=g.embed(), view=self)
+            return
+        # Second pick: resolve the pair while controls are locked.
+        first = g.first_pick
+        second = index
+        g.first_pick = None
+        g.turns += 1
+        g.locked = True
+        g.remember_visible(g.current)
+        await interaction.response.edit_message(embed=g.embed(), view=self)
+        await self._resolve_pair(first, second)
+
+    async def _resolve_pair(self, first, second):
+        g = self.game
+        player = g.current
+        a, b = g.cards[first], g.cards[second]
+        if a == b and a != STAR:
+            g.matched.update((first, second))
+            g.scores[player.id] += 1
+            # Correct matches keep the player's turn.
+        elif a == STAR or b == STAR:
+            star_index = first if a == STAR else second
+            other_index = second if a == STAR else first
+            g.matched.add(star_index)
+            g.revealed.discard(other_index)
+            g.scores[player.id] += 1
+            g.star_cards[player.id] += 1
+            g.turn = 1 - g.turn
         else:
-            self.game.winner = None
-        self.game.last_action_desc = f"⏰ Total game time expired!"
-        self.game.end_game("total_time")
-        await self.finish_game()
+            await asyncio.sleep(1.1)
+            if g.finished:
+                return
+            g.revealed.discard(first); g.revealed.discard(second)
+            g.turn = 1 - g.turn
+        g.locked = False
+        for player_obj in g.players: g.remember_visible(player_obj)
+        if len(g.matched) == len(g.cards):
+            g.finished = True
+            p1, p2 = g.players
+            if g.scores[p1.id] > g.scores[p2.id]: g.winner = p1
+            elif g.scores[p2.id] > g.scores[p1.id]: g.winner = p2
+            else: g.reason = "It's a tie!"
+        if g.deadline and time.monotonic() >= g.deadline:
+            g.finished = True
+            p1, p2 = g.players
+            if g.scores[p1.id] > g.scores[p2.id]: g.winner = p1
+            elif g.scores[p2.id] > g.scores[p1.id]: g.winner = p2
+            else: g.reason = "Time expired — it's a tie!"
+        await self._edit()
+        if g.finished:
+            await self._finish()
+        elif g.current.bot:
+            self.ai_task = asyncio.create_task(self._bot_turn())
 
-    async def button_callback(self, interaction: discord.Interaction):
-        if self.game.is_processing: return await interaction.response.send_message("Please wait...", ephemeral=True)
-        self.game.is_processing = True
-        custom_id = interaction.data["custom_id"]
-        _, r_str, c_str = custom_id.split('_')
-        r, c = int(r_str), int(c_str)
-        result = self.game.flip_card(r, c)
-        if result == "star_card":
-            await self.update_view(interaction, disable_all=True)
-            await asyncio.sleep(1.2)
-            self.game.board[r][c]['revealed'] = False
-            await self.update_view()
-            self.game.next_turn()
-            self._turn_event.set()
-        elif result == "first_card":
-            await self.update_view(interaction)
-        elif result == "match":
-            await self.update_view(interaction)
-            if self.game.is_game_over():
-                await self.finish_game()
-        elif result == "no_match":
-            await self.update_view(interaction, disable_all=True)
-            await asyncio.sleep(1.5)
-            self.game.hide_cards(r, c)
-            self.game.next_turn()
-            self._turn_event.set()
-            await self.update_view()
-        self.game.is_processing = False
+    async def _bot_turn(self):
+        await asyncio.sleep(0.8)
+        g = self.game
+        if g.finished or g.locked or not g.current.bot: return
+        picks = g.choose_bot_cards()
+        if not picks: return
+        first, second = picks
+        if g.cards[first] == STAR:
+            scorer = g.current
+            g.revealed.add(first)
+            g.matched.add(first)
+            g.scores[scorer.id] += 1
+            g.star_cards[scorer.id] += 1
+            g.turns += 1
+            g.turn = 1 - g.turn
+            if len(g.matched) == len(g.cards):
+                g.finished = True
+                p1, p2 = g.players
+                if g.scores[p1.id] > g.scores[p2.id]: g.winner = p1
+                elif g.scores[p2.id] > g.scores[p1.id]: g.winner = p2
+                else: g.reason = "It's a tie!"
+            await self._edit()
+            if g.finished: await self._finish()
+            elif g.current.bot: self.ai_task = asyncio.create_task(self._bot_turn())
+            return
+        g.revealed.add(first); g.remember_visible(g.current)
+        await self._edit()
+        await asyncio.sleep(0.65)
+        g.revealed.add(second); g.remember_visible(g.current)
+        g.first_pick = first; g.turns += 1; g.locked = True
+        await self._edit()
+        await self._resolve_pair(first, second)
 
-    async def quit_callback(self, interaction: discord.Interaction):
-        if interaction.user not in self.game.players:
-            return await interaction.response.send_message("You are not in this game.", ephemeral=True)
-        
-        self.game.last_action_desc = f"🚫 {interaction.user.mention} has quit the game."
-        self.game.winner = self.game.players[1] if interaction.user == self.game.players[0] else self.game.players[0]
-        self.game.end_game("quit")
-        await self.finish_game(interaction)
+    async def _timer(self):
+        try:
+            while not self.game.finished:
+                await asyncio.sleep(1)
+                if self.game.deadline and time.monotonic() >= self.game.deadline:
+                    g = self.game
+                    g.finished = True
+                    p1, p2 = g.players
+                    if g.scores[p1.id] > g.scores[p2.id]: g.winner = p1
+                    elif g.scores[p2.id] > g.scores[p1.id]: g.winner = p2
+                    else: g.reason = "Time expired — it's a tie!"
+                    g.revealed.clear(); g.first_pick = None; g.locked = False
+                    await self._finish()
+                    return
+        except asyncio.CancelledError:
+            pass
 
-    async def finish_game(self, interaction: discord.Interaction = None):
-        self._turn_loop_task.cancel()
-        for child in self.children:
-            child.disabled = True
-        await self.update_view(interaction)
-        guild_id = self.channel.guild.id
-        game_time = time.time() - self.game.start_time
-        p1 = self.game.players[0]
-        p2 = self.game.players[1]
-        create_flipnfind_table(self.supabase, guild_id)
-        if self.game.winner:
-            winner = self.game.winner
-            loser = p2 if winner.id == p1.id else p1
-            if not winner.bot:
-                update_flipnfind_stats(self.supabase, guild_id, f"{winner.id}_{self.game.difficulty}", "win", game_time, self.game.turns, star_cards=self.game.star_cards[winner.id])
-            if not loser.bot:
-                update_flipnfind_stats(self.supabase, guild_id, f"{loser.id}_{self.game.difficulty}", "loss", game_time, self.game.turns, star_cards=self.game.star_cards[loser.id])
-        else:
-            if not p1.bot: update_flipnfind_stats(self.supabase, guild_id, f"{p1.id}_{self.game.difficulty}", "loss", game_time, self.game.turns, star_cards=self.game.star_cards[p1.id])
-            if not p2.bot: update_flipnfind_stats(self.supabase, guild_id, f"{p2.id}_{self.game.difficulty}", "loss", game_time, self.game.turns, star_cards=self.game.star_cards[p2.id])
-        active_games.pop(p1.id, None)
-        active_games.pop(p2.id, None)
+    async def _quit(self, interaction):
+        if interaction.user.id not in {p.id for p in self.game.players}:
+            return await interaction.response.send_message("You're not a player in this game.", ephemeral=True)
+        self.game.finished = True
+        self.game.reason = f"{interaction.user.display_name} left the match."
+        self.game.winner = self.game.players[1] if interaction.user.id == self.game.players[0].id else self.game.players[0]
+        await interaction.response.edit_message(embed=self.game.embed(), view=self)
+        await self._finish()
+
+    async def _finish(self):
+        if self.finished_saved: return
+        self.finished_saved = True
+        g = self.game
+        g.finished = True
+        if self.timer_task and self.timer_task is not asyncio.current_task(): self.timer_task.cancel()
+        if self.ai_task and self.ai_task is not asyncio.current_task(): self.ai_task.cancel()
+        for p in g.players: active_games.pop(p.id, None)
+        elapsed = max(0.1, g.elapsed)
+        for player in g.players:
+            if player.bot: continue
+            result = "win" if g.winner and player.id == g.winner.id else "loss"
+            try:
+                await run_db(update_flipnfind_stats, self.supabase, self.guild_id, f"{player.id}_{g.difficulty}", result, elapsed, g.turns, g.star_cards[player.id])
+            except Exception:
+                logger.exception("Could not save Flip & Find stats for %s", player.id)
+        await self._edit()
+        self.stop()
+
+    async def on_timeout(self):
+        if not self.game.finished:
+            self.game.finished = True
+            self.game.reason = "The game timed out."
+            await self._finish()
+
+
+async def _start_game(interaction, opponent, difficulty, supabase):
+    if interaction.user.id in active_games or (not opponent.bot and opponent.id in active_games):
+        return await interaction.followup.send("One of the players is already in a game.", ephemeral=True)
+    game = FlipGame(interaction.user, opponent, difficulty)
+    view = FlipView(game, supabase, interaction.guild_id)
+    msg = await interaction.channel.send(embed=game.embed(), view=view)
+    view.message = msg
+    if not interaction.user.bot: active_games[interaction.user.id] = game
+    if not opponent.bot: active_games[opponent.id] = game
+    if opponent.bot: view.ai_task = asyncio.create_task(view._bot_turn())
+    await interaction.followup.send(f"Flip & Find started against {opponent.mention} — {difficulty.title()} mode.", ephemeral=True)
+
 
 def setup(bot, supabase):
-    @bot.tree.command(name="flipnfind", description="Play Flip & Find with another user!")
-    @app_commands.describe(opponent="The user you want to play against", difficulty="Choose difficulty: Easy, Medium, Hard, Extreme")
+    @bot.tree.command(name="flipnfind", description="Play Flip & Find against a member or HexxaBot")
+    @app_commands.describe(opponent="Optional member opponent. Leave empty to play HexxaBot.", difficulty="Choose a difficulty")
     @app_commands.choices(difficulty=[
-        app_commands.Choice(name="Easy (4x4, untimed)", value="easy"),
-        app_commands.Choice(name="Medium (4x4, 90s)", value="medium"),
-        app_commands.Choice(name="Hard (5x5, untimed)", value="hard"),
-        app_commands.Choice(name="Extreme (5x5, 120s)", value="extreme"),
+        app_commands.Choice(name="Easy (4×4)", value="easy"),
+        app_commands.Choice(name="Medium (4×4 · 90s)", value="medium"),
+        app_commands.Choice(name="Hard (5×5)", value="hard"),
+        app_commands.Choice(name="Extreme (5×5 · 120s)", value="extreme"),
     ])
-    async def flipnfind(interaction: discord.Interaction, opponent: discord.Member, difficulty: app_commands.Choice[str] = None):
-        if opponent.bot:
-            await interaction.response.send_message("❌ You cannot play Flip & Find against bots (yet 😉). Please choose a human opponent.", ephemeral=True)
-            return
-        if opponent.id == interaction.user.id or interaction.user.id in active_games or opponent.id in active_games:
-            await interaction.response.send_message("❌ Cannot start game. You or your opponent may already be in a game.", ephemeral=True)
-            return
+    async def flipnfind(interaction: discord.Interaction, opponent: discord.Member = None, difficulty: app_commands.Choice[str] = None):
+        target = opponent or bot.user
+        if target is None: return await interaction.response.send_message("The bot is starting. Try again shortly.", ephemeral=True)
+        if interaction.user.id == target.id: return await interaction.response.send_message("You can't challenge yourself.", ephemeral=True)
+        if interaction.user.id in active_games or (not target.bot and target.id in active_games):
+            return await interaction.response.send_message("One of the players is already in a game.", ephemeral=True)
         chosen = difficulty.value if difficulty else "easy"
-        config = DIFFICULTY_CONFIG[chosen]
-        grid_size = config["grid"]
-        time_limit = config["time_limit"]
-        is_timed = config["timed"]
-        channel = interaction.channel
-        async def start_game():
-            p1 = interaction.user
-            p2 = opponent
-            active_games[p1.id] = True
-            active_games[p2.id] = True
-            game = FlipnFindGame(p1, p2, chosen)
-            view = FlipnFindView(game, supabase, channel, bot)
-            msg = await channel.send(embed=view.create_embed(), view=view)
-            view.message = msg
-        if opponent.bot:
-            await start_game()
-        else:
-            invite_view = discord.ui.View(timeout=INVITE_TIMEOUT)
-            accepted = asyncio.Event()
-            invite_expired = False
-            async def accept_callback(ctx: discord.Interaction):
-                if ctx.user.id != opponent.id:
-                    return await ctx.response.send_message("This invite isn't for you!", ephemeral=True)
-                for item in invite_view.children: item.disabled = True
-                await ctx.response.edit_message(embed=invite_embed, view=invite_view)
-                try:
-                    await ctx.user.send(f"Starting challenge with {interaction.user.display_name}! Good luck! 🎴", silent=True)
-                except Exception:
-                    pass
-                accepted.set()
-            async def decline_callback(ctx: discord.Interaction):
-                if ctx.user.id != opponent.id:
-                    return await ctx.response.send_message("This invite isn't for you!", ephemeral=True)
-                for item in invite_view.children: item.disabled = True
-                await ctx.response.edit_message(content=f"{opponent.mention} declined the challenge.", embed=None, view=None)
-                accepted.clear()
-            accept_btn = discord.ui.Button(label="Accept", style=discord.ButtonStyle.success)
-            decline_btn = discord.ui.Button(label="Decline", style=discord.ButtonStyle.danger)
-            accept_btn.callback = accept_callback
-            decline_btn.callback = decline_callback
-            invite_view.add_item(accept_btn)
-            invite_view.add_item(decline_btn)
-            invite_embed = discord.Embed(
-                title="🎴 Flip & Find Challenge!",
-                description=(
-                    f"**Challenger:** {interaction.user.mention}\n"
-                    f"**Opponent:** {opponent.mention}\n"
-                    f"**Difficulty:** {chosen.title()}\n"
-                    f"**Grid Size:** {grid_size}x{grid_size}\n"
-                    + (f"**Time Limit:** {time_limit}s\n" if is_timed else "") +
-                    f"**Channel:** {channel.mention}\n\n"
-                    f"You have {INVITE_TIMEOUT} seconds to accept or decline."
-                ),
-                color=discord.Color.orange()
-            )
-            invite_embed.set_footer(text="Click Accept to play, Decline to refuse.")
-            try:
-                await opponent.send(embed=invite_embed, view=invite_view)
-                await interaction.response.send_message(f"✅ Invitation sent to {opponent.mention}'s DMs!", ephemeral=True)
-            except discord.Forbidden:
-                await interaction.response.send_message(f"⚠️ Couldn't DM {opponent.mention}. Sending invite in this channel.", embed=invite_embed, view=invite_view)
-            try:
-                await asyncio.wait_for(accepted.wait(), timeout=INVITE_TIMEOUT)
-                if accepted.is_set():
-                    await start_game()
-            except asyncio.TimeoutError:
-                invite_expired = True
-                for item in invite_view.children: item.disabled = True
-                await channel.send(f"⏰ {opponent.mention} did not respond in time. Challenge expired.")
+        if target.bot:
+            await interaction.response.defer(ephemeral=True)
+            return await _start_game(interaction, target, chosen, supabase)
+        invite = FlipInvite(target)
+        embed = discord.Embed(title="🎴 Flip & Find challenge", description=f"{target.mention}, {interaction.user.mention} challenged you to Flip & Find ({chosen.title()}).\nAccept within {INVITE_TIMEOUT} seconds to play.", color=discord.Color.purple())
+        await interaction.response.defer(ephemeral=True)
+        try:
+            invite.message = await target.send(embed=embed, view=invite)
+            await interaction.followup.send(f"Invitation sent to {target.mention} by DM.", ephemeral=True)
+        except discord.Forbidden:
+            invite.message = await interaction.channel.send(embed=embed, view=invite)
+            await interaction.followup.send("I couldn't DM them, so the invitation is in this channel.", ephemeral=True)
+        try: await asyncio.wait_for(invite.event.wait(), timeout=INVITE_TIMEOUT)
+        except asyncio.TimeoutError: invite.accepted = False
+        if invite.accepted: await _start_game(interaction, target, chosen, supabase)
+        else: await interaction.followup.send("The Flip & Find invitation expired or was declined.", ephemeral=True)
 
-    @bot.tree.command(name="flipnfind-stats", description="Check your Flip & Find stats")
-    @app_commands.describe(member="The user to check stats for (optional)")
+    @bot.tree.command(name="flipnfind-stats", description="Check Flip & Find stats")
+    @app_commands.describe(member="Optional member to check")
     async def flipnfind_stats(interaction: discord.Interaction, member: discord.Member = None):
-        target_user = member or interaction.user
-        guild_id = interaction.guild_id
-        stats_by_diff = {}
-        total = {"wins": 0, "losses": 0, "total_games": 0, "best_time": None, "best_turns": None, "star_cards": 0}
-        for diff in DIFFICULTY_CONFIG.keys():
-            stats = get_flipnfind_stats(supabase, guild_id, f"{target_user.id}_{diff}")
-            stats_by_diff[diff] = stats or {"wins": 0, "losses": 0, "total_games": 0, "best_time": None, "best_turns": None, "star_cards": 0}
-            total["wins"] += stats_by_diff[diff]["wins"]
-            total["losses"] += stats_by_diff[diff]["losses"]
-            total["total_games"] += stats_by_diff[diff]["total_games"]
-            total["star_cards"] += stats_by_diff[diff].get("star_cards", 0)
-            if stats_by_diff[diff]["best_time"] is not None:
-                if total["best_time"] is None or stats_by_diff[diff]["best_time"] < total["best_time"]:
-                    total["best_time"] = stats_by_diff[diff]["best_time"]
-            if stats_by_diff[diff]["best_turns"] is not None:
-                if total["best_turns"] is None or stats_by_diff[diff]["best_turns"] < total["best_turns"]:
-                    total["best_turns"] = stats_by_diff[diff]["best_turns"]
-        embed = discord.Embed(title=f"📊 {target_user.display_name}'s Flip & Find Stats", color=discord.Color.blue())
-        embed.set_thumbnail(url=target_user.display_avatar.url)
-        for diff, label in zip(DIFFICULTY_CONFIG.keys(), ["Easy", "Medium", "Hard", "Extreme"]):
-            s = stats_by_diff[diff]
-            if diff in ("hard", "extreme"):
-                embed.add_field(name=f"{label}", value=f"🏆 Wins: {s['wins']}\n❌ Losses: {s['losses']}\n🎮 Games: {s['total_games']}\n🌟 Star Cards: {s.get('star_cards', 0)}\n" + (f"⚡ Best Time: {s['best_time']:.1f}s\n" if s['best_time'] else "") + (f"🎯 Best Turns: {s['best_turns']}" if s['best_turns'] else ""), inline=False)
-            else:
-                embed.add_field(name=f"{label}", value=f"🏆 Wins: {s['wins']}\n❌ Losses: {s['losses']}\n🎮 Games: {s['total_games']}\n" + (f"⚡ Best Time: {s['best_time']:.1f}s\n" if s['best_time'] else "") + (f"🎯 Best Turns: {s['best_turns']}" if s['best_turns'] else ""), inline=False)
-        embed.add_field(name="Total", value=f"🏆 Wins: {total['wins']}\n❌ Losses: {total['losses']}\n🎮 Games: {total['total_games']}\n🌟 Star Cards: {total['star_cards']}\n" + (f"⚡ Best Time: {total['best_time']:.1f}s\n" if total['best_time'] else "") + (f"🎯 Best Turns: {total['best_turns']}" if total['best_turns'] else ""), inline=False)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        target = member or interaction.user
+        try:
+            stats = {}
+            for difficulty in DIFFICULTY_CONFIG:
+                stats[difficulty] = await run_db(get_flipnfind_stats, supabase, interaction.guild_id, f"{target.id}_{difficulty}") or {}
+            wins = sum(int(v.get("wins", 0) or 0) for v in stats.values())
+            losses = sum(int(v.get("losses", 0) or 0) for v in stats.values())
+            games = sum(int(v.get("total_games", 0) or 0) for v in stats.values())
+            stars = sum(int(v.get("star_cards", 0) or 0) for v in stats.values())
+            embed = discord.Embed(title=f"🎴 {target.display_name}'s Flip & Find stats", color=discord.Color.purple())
+            embed.add_field(name="Overall", value=f"Games: **{games}**\nWins: **{wins}**\nLosses: **{losses}**\nStar cards: **{stars}**", inline=False)
+            for difficulty, row in stats.items():
+                embed.add_field(name=difficulty.title(), value=f"{row.get('wins',0)}W / {row.get('losses',0)}L · {row.get('total_games',0)} games", inline=True)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception:
+            logger.exception("Flip & Find stats lookup failed")
+            await interaction.response.send_message("Could not load stats right now.", ephemeral=True)
 
-    @bot.tree.command(name="flipnfind-lb", description="Show the Flip & Find leaderboard")
+    @bot.tree.command(name="flipnfind-lb", description="Show the server Flip & Find leaderboard")
     async def flipnfind_leaderboard(interaction: discord.Interaction):
         await interaction.response.defer()
-        leaderboard_data = get_flipnfind_leaderboard(supabase, interaction.guild_id, 10)
-        if not leaderboard_data:
-            return await interaction.followup.send("No one has played Flip & Find yet!")
-        embed = discord.Embed(title="🎴 Flip & Find Leaderboard", color=discord.Color.gold())
-        if interaction.guild.icon:
-            embed.set_thumbnail(url=interaction.guild.icon.url)
-        lines = []
-        for i, entry in enumerate(leaderboard_data):
-            try:
-                member = await interaction.guild.fetch_member(int(entry['user_id']))
-                name = member.display_name
-            except (discord.NotFound, discord.HTTPException):
-                name = f"User ({entry['user_id'][-4:]})"
-            medal = "🥇" if i == 0 else "🥈" if i == 1 else "🥉" if i == 2 else f"**#{i+1}**"
-            lines.append(f"{medal} **{name}** — Wins: {entry.get('wins', 0)} | 🌟 Star Cards: {entry.get('star_cards', 0)}")
-        embed.description = "\n".join(lines)
-        await interaction.followup.send(embed=embed) 
+        try:
+            rows = await run_db(get_flipnfind_leaderboard, supabase, interaction.guild_id, 10)
+            if not rows: return await interaction.followup.send("No one has played Flip & Find yet.")
+            lines = []
+            for n, row in enumerate(rows, 1):
+                member = interaction.guild.get_member(int(row["user_id"]))
+                name = member.display_name if member else f"User {str(row['user_id'])[-4:]}"
+                lines.append(f"**#{n} {name}** — {row.get('wins',0)} wins · ⭐ {row.get('star_cards',0)}")
+            await interaction.followup.send(embed=discord.Embed(title="🎴 Flip & Find leaderboard", description="\n".join(lines), color=discord.Color.gold()))
+        except Exception:
+            logger.exception("Flip & Find leaderboard failed")
+            await interaction.followup.send("Could not load the leaderboard right now.")

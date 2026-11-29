@@ -6,8 +6,9 @@ from discord import app_commands
 from datetime import datetime, timedelta, timezone
 from utils.database import (
     get_job_data, create_job_data, update_job_data, assign_job, 
-    quit_job, add_work_experience, get_user_balance, update_user_balance
+    quit_job, add_work_experience, get_user_balance
 )
+from utils.database import run_db
 
 logger = logging.getLogger(__name__)
 
@@ -165,9 +166,21 @@ class WorkQuestionView(discord.ui.View):
                 exp_gained = self.job_info["exp_per_work"]
                 
                 # Update database
-                add_work_experience(self.supabase, str(self.user.id), exp_gained, earnings)
-                update_user_balance(self.supabase, str(self.user.id), earnings, "add")
-                
+                # The V7 RPC updates career progress and credits HXC in one DB transaction.
+                saved = await run_db(add_work_experience, self.supabase, str(self.user.id), exp_gained, earnings)
+                if not saved:
+                    cancelled = discord.Embed(
+                        title="⚠️ Work Cancelled",
+                        description="Your job is no longer active, so this work attempt was not paid.",
+                        color=discord.Color.orange()
+                    )
+                    try:
+                        await interaction.response.edit_message(embed=cancelled, view=None)
+                    except discord.NotFound:
+                        if self.message:
+                            await self.message.edit(embed=cancelled, view=None)
+                    return
+
                 # Update cooldown
                 work_cooldowns[self.user.id] = datetime.now(timezone.utc) + timedelta(seconds=self.job_info["work_cooldown"])
                 
@@ -177,8 +190,8 @@ class WorkQuestionView(discord.ui.View):
                     color=discord.Color.green()
                 )
                 
-                new_balance = get_user_balance(self.supabase, str(self.user.id))
-                updated_job_data = get_job_data(self.supabase, str(self.user.id))
+                new_balance = await run_db(get_user_balance, self.supabase, str(self.user.id))
+                updated_job_data = await run_db(get_job_data, self.supabase, str(self.user.id))
                 
                 embed.add_field(name="💰 Earnings", value=f"Balance: {new_balance['balance']} HXC\nTotal Earned: {updated_job_data['total_earned']} HXC", inline=True)
                 embed.add_field(name="⭐ Progress", value=f"Experience: {updated_job_data['experience']} EXP\nWork Count: {updated_job_data['work_count']}", inline=True)
@@ -221,9 +234,9 @@ def setup(bot, supabase):
         user_id = str(interaction.user.id)
         
         # Get or create job data
-        job_data = get_job_data(supabase, user_id)
+        job_data = await run_db(get_job_data, supabase, user_id)
         if not job_data:
-            job_data = create_job_data(supabase, user_id)
+            job_data = await run_db(create_job_data, supabase, user_id)
         
         # Check if user has a job
         if not job_data["current_job"]:
@@ -278,9 +291,9 @@ def setup(bot, supabase):
         user_id = str(interaction.user.id)
         
         # Get or create job data
-        job_data = get_job_data(supabase, user_id)
+        job_data = await run_db(get_job_data, supabase, user_id)
         if not job_data:
-            job_data = create_job_data(supabase, user_id)
+            job_data = await run_db(create_job_data, supabase, user_id)
         
         # Create main job page
         embed = discord.Embed(
@@ -429,7 +442,7 @@ class InterviewView(discord.ui.View):
                 return
             self.answered = True
             if option_index == self.question_data["correct"]:
-                assign_job(self.supabase, str(self.user.id), self.job_name)
+                await run_db(assign_job, self.supabase, str(self.user.id), self.job_name)
                 job_info = get_job_by_name(self.job_name)
                 embed = discord.Embed(title="🎉 Congratulations!", description=f"You've been hired as a **{job_info['emoji']} {self.job_name}**!", color=discord.Color.green())
                 embed.add_field(name="Job Details", value=f"💵 Pay: {job_info['pay_min']}-{job_info['pay_max']} HXC per work\n⭐ Experience: +{job_info['exp_per_work']} per work\n⏱️ Cooldown: {job_info['work_cooldown']}s between works\n📅 Requirement: Work {job_info['work_frequency']['times']} times per {job_info['work_frequency']['hours']} hours", inline=False)
@@ -484,7 +497,7 @@ class ConfirmQuitView(discord.ui.View):
             await interaction.response.send_message("This isn't your decision!", ephemeral=True)
             return
         old_job = self.job_data["current_job"]
-        quit_job(self.supabase, str(self.user.id))
+        await run_db(quit_job, self.supabase, str(self.user.id))
         embed = discord.Embed(title="👋 Job Quit", description=f"You've quit your job as **{old_job}**. Your experience has been preserved.", color=discord.Color.orange())
         await interaction.response.edit_message(embed=embed, view=None)
     
