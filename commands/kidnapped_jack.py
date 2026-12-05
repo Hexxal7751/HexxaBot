@@ -164,10 +164,17 @@ class KidnappedJackGame:
                 self.game_history.append(f"🎉 {player.user.mention} removed pairs: {pair_text}")
     
     def get_current_player(self):
+        """Return the current player safely, or None if nobody remains."""
+        if not self.players:
+            return None
+        if not 0 <= self.current_player_index < len(self.players):
+            self.current_player_index = 0
         return self.players[self.current_player_index]
     
     def get_next_player(self):
         """Get the next player who still has cards"""
+        if not self.players:
+            return None
         next_index = (self.current_player_index + 1) % len(self.players)
         attempts = 0
         
@@ -182,7 +189,13 @@ class KidnappedJackGame:
     def draw_card(self, from_player_index):
         """Current player draws a card from another player"""
         current_player = self.get_current_player()
+        if current_player is None:
+            return False, "There are no players remaining."
+        if not 0 <= from_player_index < len(self.players):
+            return False, "That player is no longer in the game."
         from_player = self.players[from_player_index]
+        if from_player is current_player:
+            return False, "You cannot draw from yourself."
         
         if len(from_player.hand) == 0:
             return False, "That player has no cards left!"
@@ -234,6 +247,9 @@ class KidnappedJackGame:
             return True, "Game over!"
         
         # Move to next player
+        if not self.players:
+            self.game_over = True
+            return True, "Game over — no players remain."
         self.current_player_index = (self.current_player_index + 1) % len(self.players)
         attempts = 0
         while (self.players[self.current_player_index].eliminated or 
@@ -366,6 +382,8 @@ class KidnappedJackView(discord.ui.View):
         else:
             # Game is in progress - organized player buttons
             current_player = self.game.get_current_player()
+            if current_player is None:
+                return
             available_players = []
             
             for i, player in enumerate(self.game.players):
@@ -512,12 +530,12 @@ class KidnappedJackView(discord.ui.View):
     async def _run_bot_turns(self):
         """Automatically play turns for bot members added to the lobby."""
         try:
-            while self.game.game_started and not self.game.game_over and self.game.get_current_player().user.bot:
+            while self.game.game_started and not self.game.game_over and self.game.get_current_player() is not None and self.game.get_current_player().user.bot:
                 await asyncio.sleep(random.uniform(1.0, 1.8))
                 if self.game.game_over:
                     break
                 current = self.game.get_current_player()
-                if not current.user.bot:
+                if current is None or not current.user.bot:
                     break
                 candidates = [i for i, player in enumerate(self.game.players)
                               if player is not current and not player.eliminated and player.hand]
@@ -564,21 +582,26 @@ class KidnappedJackView(discord.ui.View):
             
         was_host = (player_index == 0)  # Host is always the first player
         
-        # Handle game state if game is in progress
-        if self.game.game_started and not self.game.game_over:
-            # If it's the current player's turn, move to next player
-            if self.game.current_player_index == player_index:
-                self.game.current_player_index = (self.game.current_player_index - 1) % len(self.game.players)
-            elif self.game.current_player_index > player_index:
-                self.game.current_player_index -= 1
-                
-            # Remove player's cards from the game
-            if player_to_remove.hand:
-                self.game.game_history.append(f"{player_to_remove.user.mention}'s cards were discarded")
-        
-        # Remove player from game
+        # Record whether the departing player currently owns the turn.
+        was_current = (
+            self.game.game_started
+            and not self.game.game_over
+            and self.game.current_player_index == player_index
+        )
+        if self.game.game_started and not self.game.game_over and player_to_remove.hand:
+            self.game.game_history.append(f"{player_to_remove.user.mention}'s cards were discarded")
+
+        # Remove player from game before adjusting the index.
         self.game.players.remove(player_to_remove)
         active_games.pop(interaction.user.id, None)
+        if not self.game.players:
+            self.game.current_player_index = 0
+        elif was_current:
+            self.game.current_player_index = player_index % len(self.game.players)
+        elif self.game.current_player_index > player_index:
+            self.game.current_player_index -= 1
+        else:
+            self.game.current_player_index %= len(self.game.players)
         
         # If game is in progress, don't end it
         if self.game.game_started and not self.game.game_over:
@@ -590,11 +613,14 @@ class KidnappedJackView(discord.ui.View):
                 self.game.game_history.append(f"👑 {new_host.user.mention} is the new host!")
             
             # If only one player remains, they win
-            if len([p for p in self.game.players if not p.eliminated]) == 1:
-                winner = next((p for p in self.game.players if not p.eliminated), None)
-                if winner:
-                    winner.win_place = len([p for p in self.game.players if p.win_place > 0]) + 1
-                    self.game._end_game(winner)
+            remaining = [p for p in self.game.players if not p.eliminated]
+            if len(remaining) == 1:
+                winner = remaining[0]
+                winner.win_place = len([p for p in self.game.players if p.win_place > 0]) + 1
+                self.game._end_game(winner)
+            elif not remaining:
+                self.game.game_over = True
+                self.game.game_history.append("❌ The game ended because no players remain.")
         else:
             # Game hasn't started yet
             self.game.game_history.append(f"{player_to_remove.user.mention} left the game")
@@ -619,6 +645,9 @@ class KidnappedJackView(discord.ui.View):
     
     async def draw_card_callback(self, interaction: discord.Interaction):
         current_player = self.game.get_current_player()
+        if current_player is None:
+            await interaction.response.send_message("This game has no remaining players.", ephemeral=True)
+            return
         if interaction.user.id != current_player.user.id:
             await interaction.response.send_message("It's not your turn!", ephemeral=True)
             return
@@ -939,23 +968,25 @@ class KidnappedJackView(discord.ui.View):
         return {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
         
     def create_embed(self):
-        """Create a clean, organized embed for the game"""
+        """Build the lobby, in-progress, or final standings embed safely."""
         embed = discord.Embed(
-            title=f"🎭 {self.game.jack_nickname} - Kidnapped Jack" if not self.game.game_over else f"🏁 Game Over - {self.game.jack_nickname}",
-            color=discord.Color.red() if not self.game.game_over else discord.Color.green()
+            title=(
+                f"🎭 {self.game.jack_nickname} - Kidnapped Jack"
+                if not self.game.game_over
+                else f"🏁 Game Over - {self.game.jack_nickname}"
+            ),
+            color=discord.Color.red() if not self.game.game_over else discord.Color.green(),
         )
-        
-        # Add game status based on game state
+
         if not self.game.game_started:
-            # Lobby/join phase
-            player_list = "\n".join([f"👤 {p.user.mention}" for p in self.game.players])
+            player_list = "\n".join(
+                f"👤 {player.user.mention}" for player in self.game.players
+            ) or "No players yet!"
             embed.description = (
-                f"🃏 **A game of Kidnapped Jack is starting!**\n"
-                f"👥 Players: {len(self.game.players)}/{MAX_PLAYERS}\n"
-                f"\n**Players Joined:**\n{player_list or 'No players yet!'}"
+                "🃏 **A game of Kidnapped Jack is starting!**\n"
+                f"👥 Players: {len(self.game.players)}/{MAX_PLAYERS}\n\n"
+                f"**Players Joined:**\n{player_list}"
             )
-            
-            # Add game rules
             embed.add_field(
                 name="🎯 How to Play",
                 value=(
@@ -964,149 +995,128 @@ class KidnappedJackView(discord.ui.View):
                     "3. Make pairs to remove them from your hand.\n"
                     "4. Last player with cards loses as the Kidnapper!"
                 ),
-                inline=False
+                inline=False,
             )
-            
-            # Add join instructions
             embed.set_footer(text="🔵 Click 'Join Game' to play! • HexxaBot V7")
-            
-        elif not self.game.game_over:
-            # Game in progress
+            return embed
+
+        if not self.game.game_over:
             current_player = self.game.get_current_player()
-            turn_indicator = f"🎯 **{current_player.user.mention}'s Turn**\n👉 Choose a player to draw from below"
-            embed.description = turn_indicator
-            
-            # Player status with card counts and visual indicators
-            active_players = [p for p in self.game.players if not p.eliminated and len(p.hand) > 0]
+            if current_player is None:
+                embed.description = "⚠️ No active players remain. The game is being closed."
+                embed.set_footer(text="HexxaBot V7")
+                return embed
+
+            embed.description = (
+                f"🎯 **{current_player.user.mention}'s Turn**\n"
+                "👉 Choose a player to draw from below"
+            )
+            active_players = [
+                player for player in self.game.players
+                if not player.eliminated and player.hand
+            ]
             player_status = []
-            
-            if winner.is_kidnapper:
-                label = f"💀 {winner.user.mention} - Kidnapper (Lost)"
-            elif winner.win_place == 1:
-                label = f"🏆 {winner.user.mention} - Winner (1st place)"
-            else:
-                suffix = self._get_ordinal_suffix(winner.win_place)
-                label = f"🥈 {winner.user.mention} - {winner.win_place}{suffix} place"
-                player_status.append(label) # in-progress block
-                winner_text.append(label) # game-over block
-                
-            if active_players:
-                player_status.append("\n**Still in the game:**")
-            
-            # Then show active players
-            for player in self.game.players:
-                if player.eliminated:
-                    continue
-                    
-                if player == current_player:
-                    status = f"🎯 {player.user.mention} ({len(player.hand)} cards) ⭐"
+            winners = sorted(
+                getattr(self.game, "winners", []),
+                key=lambda player: player.win_place,
+            )
+            for finished_player in winners:
+                if finished_player.is_kidnapper:
+                    label = f"💀 {finished_player.user.mention} - Kidnapper (Lost)"
+                elif finished_player.win_place == 1:
+                    label = f"🏆 {finished_player.user.mention} - Winner (1st place)"
                 else:
-                    status = f"🂴 {player.user.mention} ({len(player.hand)} cards)"
-                player_status.append(status)
-            
+                    suffix = self._get_ordinal_suffix(finished_player.win_place)
+                    label = (
+                        f"🏅 {finished_player.user.mention} - "
+                        f"{finished_player.win_place}{suffix} place"
+                    )
+                player_status.append(label)
+
+            if active_players and winners:
+                player_status.append("\n**Still in the game:**")
+            for player in active_players:
+                if player is current_player:
+                    player_status.append(
+                        f"🎯 {player.user.mention} ({len(player.hand)} cards) ⭐"
+                    )
+                else:
+                    player_status.append(
+                        f"🂴 {player.user.mention} ({len(player.hand)} cards)"
+                    )
+
             embed.add_field(
                 name=f"👥 Player Status ({len(active_players)} active)",
                 value="\n".join(player_status) or "No active players",
-                inline=False
+                inline=False,
             )
-            
-            # Game progress with visual bar
-            total_cards = sum(len(p.hand) for p in self.game.players)
-            progress_bar = "█" * min(10, total_cards // 5) + "░" * (10 - min(10, total_cards // 5))
+            total_cards = sum(len(player.hand) for player in self.game.players)
+            filled = min(10, total_cards // 5)
+            progress_bar = "█" * filled + "░" * (10 - filled)
             embed.add_field(
                 name="📈 Game Progress",
                 value=f"```\n[{progress_bar}] {total_cards} cards left\n```",
-                inline=False
+                inline=False,
             )
-            
-            # Add game rules reminder
             embed.add_field(
                 name="🎯 Goal",
                 value="Be the **first** to get eliminated to win as the Kidnapper!",
-                inline=False
+                inline=False,
             )
-            
-            # Add recent actions if any
-            if hasattr(self.game, 'game_history') and self.game.game_history:
+            if self.game.game_history:
                 recent_actions = "\n".join(self.game.game_history[-3:])
                 if len(self.game.game_history) > 3:
                     recent_actions = f"...\n{recent_actions}"
-                
                 embed.add_field(
                     name="📜 Recent Actions",
-                    value=recent_actions,
-                    inline=False
+                    value=recent_actions[:1024],
+                    inline=False,
                 )
-            
-            # Add footer with instructions
             embed.set_footer(text="🔵 Choose a player to draw from • HexxaBot V7")
-            
-        else:  # Game over
-            if hasattr(self.game, 'winners') and self.game.winners:
-                # Sort winners by their placement
-                winners = sorted(self.game.winners, key=lambda p: p.win_place)
-                winner_text = []
-                
-                for i, winner in enumerate(winners, 1):
-                    if winner.is_kidnapper:
-                        winner_text.append(f"💀 {winner.user.mention} - Kidnapper (Lost)")
-                    elif i == 1:
-                        winner_text.append(f"🏆 {winner.user.mention} - Winner (1st place)")
-                    else:
-                        suffix = self._get_ordinal_suffix(i)
-                        winner_text.append(f"{i}{suffix}. {winner.user.mention}")
-                
-                embed.description = "🏆 **Game Over - Final Standings**\n" + "\n".join(winner_text)
-            else:
-                embed.description = "🎮 Game Over!"
-            
-            # Add game statistics
-            duration = self.game.get_game_duration()
-            minutes = int(duration // 60)
-            seconds = int(duration % 60)
-            total_players = len(self.game.players)
-            
-            # Add more varied tips and facts
-            tips = [
-                "🔍 Pro Tip: Keep track of which cards other players are collecting to predict their moves.",
-                "🎲 Strategy: Try to get rid of high-value cards early to avoid being the last one holding them.",
-                "🧠 Did You Know? The game gets more strategic with more players - try it with 5-6 players!",
-                "⚡ Quick Tip: Pay attention to who's collecting which cards to avoid giving them a pair.",
-                "🏆 Champion Move: The best players remember which cards have been played to make better decisions.",
-                "🔄 Reminder: The first to get rid of all cards wins, while the last one becomes the Kidnapper!",
-                "🤔 Think Ahead: Sometimes it's better to keep a card that's already been paired to block others.",
-                "🎯 Expert Tip: Watch for players who are close to winning and try to block them.",
-                "💡 Strategy: In the endgame, try to keep your hand size similar to others to avoid being targeted.",
-                "🃏 Fun Fact: This game is actually adopted from the game 'Old Maid', but in some countries the game is altered with a twist!"
-            ]
-            
-            # Select 3 random tips
-            selected_tips = random.sample(tips, min(3, len(tips)))
-            tips_text = "\n\n".join(selected_tips)
-            embed.add_field(
-                name="📊 Game Stats",
-                value=f"⏱️ Game duration: {minutes}m {seconds}s",
-                inline=False
-            )
-            
-            # Add a fun fact or tip
-            fun_facts = [
-                "The Kidnapper wins by being the first to be eliminated!",
-                "Did you know? The Kidnapper's goal is to get caught!",
-                "Pro tip: Watch for players trying to get eliminated early!",
-                "The best strategy changes based on how many players are left!",
-                "Eliminating players with few cards first can be a good strategy!"
-            ]
-            
-            embed.add_field(
-                name="💡 Did You Know?",
-                value=random.choice(fun_facts),
-                inline=False
-            )
-            
-            # Add footer with rematch instructions
-            embed.set_footer(text="🔄 Click 'Rematch' to play again • HexxaBot V7")
-        
+            return embed
+
+        winners = sorted(
+            getattr(self.game, "winners", []),
+            key=lambda player: player.win_place,
+        )
+        if winners:
+            standings = []
+            for position, finished_player in enumerate(winners, 1):
+                if finished_player.is_kidnapper:
+                    standings.append(
+                        f"💀 **{finished_player.user.mention}** - Kidnapper (Lost)"
+                    )
+                elif position == 1:
+                    standings.append(
+                        f"🏆 **{finished_player.user.mention}** - Winner (1st place)"
+                    )
+                else:
+                    suffix = self._get_ordinal_suffix(position)
+                    standings.append(
+                        f"{position}{suffix}. {finished_player.user.mention}"
+                    )
+            embed.description = "🏆 **Game Over - Final Standings**\n" + "\n".join(standings)
+        else:
+            embed.description = "🎮 **Game Over!**\nNo final standings are available."
+
+        duration = self.game.get_game_duration()
+        embed.add_field(
+            name="📊 Game Stats",
+            value=f"⏱️ Game duration: {int(duration // 60)}m {int(duration % 60)}s",
+            inline=False,
+        )
+        fun_facts = [
+            "The Kidnapper loses by being the last player holding cards!",
+            "Remember which cards other players collect to anticipate their moves.",
+            "The best strategy changes as fewer players remain.",
+            "Pairs are your route to escaping the game.",
+        ]
+        embed.add_field(
+            name="💡 Did You Know?",
+            value=random.choice(fun_facts),
+            inline=False,
+        )
+        embed.set_footer(text="🔄 Click 'Rematch' to play again • HexxaBot V7")
         return embed
 
 def setup(bot, supabase):

@@ -180,6 +180,9 @@ class TicTacToeView(discord.ui.View):
             return await interaction.response.send_message("It's not your turn.", ephemeral=True)
         if not self.game.make_move(index):
             return await interaction.response.send_message("That square is unavailable.", ephemeral=True)
+
+        # Rebuild the buttons from the updated board before editing the message.
+        self._build()
         await interaction.response.edit_message(embed=self.game.embed(), view=self)
         if self.game.finished:
             await self._finish()

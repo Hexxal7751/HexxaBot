@@ -193,13 +193,14 @@ class FlipView(discord.ui.View):
                 if g.scores[p1.id] > g.scores[p2.id]: g.winner = p1
                 elif g.scores[p2.id] > g.scores[p1.id]: g.winner = p2
                 else: g.reason = "It's a tie!"
+            self._build()
             await interaction.response.edit_message(embed=g.embed(), view=self)
-            await self._edit()
             if g.finished: await self._finish()
             elif g.current.bot: self.ai_task = asyncio.create_task(self._bot_turn())
             return
         if g.first_pick is None:
             g.first_pick = index
+            self._build()
             await interaction.response.edit_message(embed=g.embed(), view=self)
             return
         # Second pick: resolve the pair while controls are locked.
@@ -209,6 +210,7 @@ class FlipView(discord.ui.View):
         g.turns += 1
         g.locked = True
         g.remember_visible(g.current)
+        self._build()
         await interaction.response.edit_message(embed=g.embed(), view=self)
         await self._resolve_pair(first, second)
 
